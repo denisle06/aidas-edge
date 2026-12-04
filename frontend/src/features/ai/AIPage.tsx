@@ -57,23 +57,42 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
   const current = Boolean(status && isFreshTimestamp(status.updated_at, 5000) && connection === 'connected');
   const apiState = resourceState(statusResource, connection);
   const cameraAvailable = current && status?.camera_status === 'available' && !cameraFailed;
-  const modelAvailable = current && status?.model_status === 'available';
   const driverStatus = current ? status?.driver_status ?? 'unknown' : 'unknown';
   const confidence = current && status?.confidence != null ? `${(status.confidence * 100).toFixed(0)}%` : '—';
+  const behaviorState = current ? status?.behavior_model_status ?? 'unknown' : 'stale';
+  const drowsinessModelState = current ? status?.drowsiness_model_status ?? 'unknown' : 'stale';
+  const drowsinessState = current && status?.drowsiness_face_detected === true ? status?.drowsiness_state ?? 'unknown' : 'unknown';
+  const drowsinessConfidence = current && status?.drowsiness_face_detected === true && status?.drowsiness_confidence != null
+    ? `${(status.drowsiness_confidence * 100).toFixed(0)}%` : '—';
+  const behaviorDetails = !current
+    ? 'Waiting for a current result'
+    : behaviorState === 'available'
+      ? `${status?.behavior_provider || '—'} · ${status?.behavior_inference_fps?.toFixed(1) ?? '—'} FPS · ${status?.behavior_latency_ms?.toFixed(0) ?? '—'} ms · ${status?.behavior_detections?.length ?? 0} detections`
+      : cleanStatus(status?.behavior_unavailable_reason || behaviorState);
+  const drowsinessDetails = !current
+    ? 'Waiting for a current result'
+    : drowsinessModelState !== 'available'
+      ? cleanStatus(status?.drowsiness_unavailable_reason || drowsinessModelState)
+      : status?.drowsiness_face_detected === false
+        ? 'No face detected · cannot assess'
+        : status?.drowsiness_face_detected !== true
+          ? 'Waiting for a current face result'
+          : `${status?.drowsiness_provider || '—'} · ${status?.drowsiness_inference_fps?.toFixed(1) ?? '—'} FPS · ${status?.drowsiness_latency_ms?.toFixed(0) ?? '—'} ms · ${drowsinessConfidence} confidence`;
   const cameraMessage = cameraFailed ? 'Camera preview could not be opened.'
-    : status?.camera_status !== 'available' ? cleanStatus(status?.camera_unavailable_reason || status?.camera_status || 'Camera unavailable')
-      : current ? 'Preview is live from the local camera.' : 'Camera status is stale; waiting for a current local update.';
+    : !current ? 'Camera status is stale; waiting for a current local update.'
+      : status?.camera_status !== 'available' ? cleanStatus(status?.camera_unavailable_reason || status?.camera_status || 'Camera unavailable')
+        : 'Preview is live from the local camera.';
 
   return <section className="ai-page page-layout" aria-label="AI monitor">
-    <PageHeading eyebrow="DRIVER MONITORING" title="AI camera & status" subtitle="YOLO26n inference and driver state from the local Edge device."
-      action={<StatusPill label={current ? (modelAvailable ? 'Model available' : cleanStatus(status?.model_status)) : 'Status stale'} status={current ? (modelAvailable ? 'available' : status?.model_status ?? 'unknown') : 'stale'} />} />
+    <PageHeading eyebrow="DRIVER MONITORING" title="AI camera & status" subtitle="Behavior detections and YuNet/EfficientNet drowsiness output from the local Edge device. Prototype models are not safety validated."
+      action={<StatusPill label={current ? (status?.model_status === 'available' ? 'Both pipelines ready' : status?.model_status === 'partial' ? 'Partial model availability' : cleanStatus(status?.model_status)) : 'Status stale'} status={current ? (status?.model_status === 'available' ? 'available' : status?.model_status === 'partial' ? 'warning' : status?.model_status ?? 'unknown') : 'stale'} />} />
     <DataStateNotice state={apiState} error={statusResource.error?.message} compact onRetry={() => void statusResource.refresh()} />
     <div className="ai-layout">
       <div className="ai-camera-column">
         <Panel title="Live camera" eyebrow="LOCAL PREVIEW" trailing={<span className="model-badge">{status?.model_name || 'YOLO26n'}{status?.model_version ? ` · ${status.model_version}` : ''}</span>} className="camera-panel">
           <div className={`camera-view ${cameraAvailable ? 'has-camera' : ''}`}>
             {cameraAvailable ? <img src="/api/camera/stream" alt="Live camera preview with detections from the matching inference frame" onError={() => setCameraFailed(true)} />
-              : <EmptyState title={cameraFailed ? 'Preview unavailable' : cleanStatus(status?.camera_status || 'Camera unavailable')} detail={cameraMessage} action={cameraFailed ? <Button variant="outlined" size="small" onClick={() => setCameraFailed(false)}>Retry preview</Button> : undefined} />}
+              : <EmptyState title={cameraFailed ? 'Preview unavailable' : !current ? 'Camera status stale' : cleanStatus(status?.camera_status || 'Camera unavailable')} detail={cameraMessage} action={cameraFailed ? <Button variant="outlined" size="small" onClick={() => setCameraFailed(false)}>Retry preview</Button> : undefined} />}
             {cameraAvailable && <div className="camera-live-tag"><span /> LIVE</div>}
           </div>
           <div className="ai-status-strip">
@@ -81,10 +100,18 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
             <div className="ai-mini-metric"><small>CONFIDENCE</small><strong>{confidence}</strong><span>Detection confidence · not a safety probability</span></div>
           </div>
           <div className="ai-inference-row">
-            <div><small>INFERENCE FPS</small><strong>{current && status?.inference_fps != null ? status.inference_fps.toFixed(1) : '—'}</strong></div>
-            <div><small>LATENCY</small><strong>{current && status?.latency_ms != null ? `${status.latency_ms.toFixed(0)} ms` : '—'}</strong></div>
-            <div className="inference-caption">Model output is normalized by the Edge API. No detections are drawn by the UI.</div>
+            <div className="ai-pipeline-metric">
+              <small>BEHAVIOR · {status?.behavior_model_name || 'YOLO26n'}</small>
+              <strong>{cleanStatus(behaviorState)}</strong>
+              <span>{behaviorDetails}</span>
+            </div>
+            <div className="ai-pipeline-metric">
+              <small>DROWSINESS · {status?.face_detector_name || 'YuNet'} + {status?.drowsiness_model_name || 'EfficientNet-B0'}</small>
+              <strong>{drowsinessModelState === 'available' && status?.drowsiness_face_detected === false ? 'No face · UNKNOWN' : cleanStatus(drowsinessState)}</strong>
+              <span>{drowsinessDetails}</span>
+            </div>
           </div>
+          <div className="inference-caption">Live model outputs only. Eyes-open and behavior detections are not a safety guarantee; missing/stale/no-face results remain Unknown.</div>
         </Panel>
       </div>
       <Panel title="AI logs" eyebrow="LATEST FIRST" trailing={<span className="log-count">{rows.length} shown</span>} className="logs-panel">

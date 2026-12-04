@@ -13,7 +13,7 @@ def make_settings(tmp_path, route_file):
         project_root=PROJECT_ROOT, data_dir=tmp_path / "runtime", route_file=route_file,
         device_id="edge-test", driver_id="D-test", telemetry_mode="simulator",
         sample_interval_seconds=0.03, stale_timeout_seconds=0.09, max_speed_kmh=60,
-        platform_base_url=None, api_key_env="AIDAS_DEVICE_API_KEY", camera_source=0,
+        platform_base_url=None, api_key_env="AIDAS_DEVICE_API_KEY", camera_source=str(tmp_path / "camera-not-present.mp4"),
         camera_width=640, camera_height=480, camera_fps=30, model_path=None,
         model_class_map={}, server_host="127.0.0.1", server_port=8000,
     )
@@ -76,3 +76,27 @@ def test_runtime_retries_video_recording_on_the_next_trip_after_an_error(tmp_pat
 
     assert started == [trip["trip_uuid"]]
     asyncio.run(runtime.stop())
+
+
+def test_runtime_initializes_inference_before_starting_camera_workers(tmp_path, route_file, monkeypatch):
+    runtime = Runtime(make_settings(tmp_path, route_file))
+    order = []
+
+    monkeypatch.setattr(runtime.sync, "start", lambda: order.append("sync"))
+
+    async def stop_sync():
+        return None
+
+    monkeypatch.setattr(runtime.sync, "stop", stop_sync)
+    monkeypatch.setattr(runtime.inference, "initialize", lambda: order.append("inference_initialize"))
+    monkeypatch.setattr(runtime.camera, "start", lambda: order.append("camera_start"))
+    monkeypatch.setattr(runtime.inference, "start", lambda _camera: order.append("inference_start"))
+
+    async def run_runtime():
+        runtime.start()
+        await runtime.run()
+        await runtime.stop()
+
+    asyncio.run(run_runtime())
+
+    assert order.index("inference_initialize") < order.index("camera_start")

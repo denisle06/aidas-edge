@@ -30,11 +30,19 @@ recording:
   bitrate_bps: 2000000
   disk_reserve_bytes: 0
 ai:
-  model_path: null
+  behavior_model_path: models/B_best.onnx
+  drowsiness_model_path: models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx
+  face_detector_model_path: models/face_detector/face_detection_yunet_2023mar.onnx
+  provider: cpu
+  inference_threads: 1
+  behavior_confidence_threshold: 0.25
+  behavior_nms_iou_threshold: 0.7
+  yunet_score_threshold: 0.6
   model_version: null
-  device: auto
   stale_timeout_seconds: 2
   log_max_rows: 5000
+  # Raw model outputs remain visible in AI Monitor; no driver-state/event policy is
+  # enabled until owner-approved confidence and temporal rules are validated.
   class_map: {}
 server:
   host: 127.0.0.1

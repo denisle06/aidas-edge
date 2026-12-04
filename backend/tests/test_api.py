@@ -23,7 +23,7 @@ def make_settings(tmp_path):
         route_file=PROJECT_ROOT / "backend/app/fixtures/routes/default.json",
         device_id="edge-test", driver_id="D-test", telemetry_mode="simulator",
         sample_interval_seconds=0.03, stale_timeout_seconds=0.09, max_speed_kmh=60,
-        platform_base_url=None, api_key_env="AIDAS_DEVICE_API_KEY", camera_source=0,
+        platform_base_url=None, api_key_env="AIDAS_DEVICE_API_KEY", camera_source=str(tmp_path / "camera-not-present.mp4"),
         camera_width=640, camera_height=480, camera_fps=30, model_path=None,
         model_class_map={}, server_host="127.0.0.1", server_port=8000,
     )
@@ -39,8 +39,22 @@ async def test_rest_contracts_and_error_envelopes(monkeypatch, tmp_path):
             assert dashboard["speed_kmh"] is None
             assert dashboard["driver_status"] == "unknown"
             ai = (await client.get("/api/ai/status")).json()
-            assert ai["camera_status"] == "unavailable"
-            assert ai["camera_unavailable_reason"] in {"opencv_unavailable", "source_open_failed", "source_file_missing"}
+            frontend_ai_fields = {
+                "status", "model_name", "model_version", "model_status", "unavailable_reason",
+                "driver_status", "confidence", "inference_fps", "latency_ms",
+                "behavior_model_name", "behavior_model_status", "behavior_unavailable_reason",
+                "behavior_provider", "behavior_inference_fps", "behavior_latency_ms", "behavior_detections",
+                "drowsiness_model_name", "face_detector_name", "drowsiness_model_status",
+                "drowsiness_unavailable_reason", "drowsiness_provider", "drowsiness_state",
+                "drowsiness_confidence", "drowsiness_face_detected", "drowsiness_face_bbox",
+                "drowsiness_inference_fps", "drowsiness_latency_ms", "drowsiness_detections",
+                "camera_status", "camera_unavailable_reason", "camera_captured_fps", "updated_at", "source",
+            }
+            assert frontend_ai_fields <= ai.keys()
+            assert ai["behavior_detections"] == [] and ai["drowsiness_detections"] == []
+            assert ai["camera_status"] in {"connecting", "unavailable"}
+            if ai["camera_status"] == "unavailable":
+                assert ai["camera_unavailable_reason"] in {"source_file_missing", "opencv_unavailable", "source_open_failed"}
             assert ai["model_status"] == "not_configured"
             assert ai["unavailable_reason"] == "model_weights_not_configured"
             assert ai["detections"] == []

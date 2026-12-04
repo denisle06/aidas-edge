@@ -1,81 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
+import pytest
+
+from app.config import PROJECT_ROOT, load_settings
 from app.services.camera import Frame
 from app.services.events import EventProcessor
-from app.services.inference import Detection, InferenceEngine, InferenceResult
+from app.services.inference import Detection, InferenceResult
 from app.storage.database import Database
 from app.storage.repository import Repository
-
-
-class FixtureDetector:
-    names = {0: "eyes_closed"}
-
-    def predict(self, _pixels):
-        return [{"class_id": 0, "class_name": "eyes_closed", "confidence": 0.91, "bbox": [1, 2, 8, 9]}]
-
-
-def inference_settings(model_path):
-    return SimpleNamespace(
-        model_path=model_path, ai_device="cpu", model_version="fixture-model",
-        ai_model_version="fixture-model",
-        camera_width=16, camera_height=12, model_class_map={}, ai_stale_timeout_seconds=2,
-    )
-
-
-def test_inference_adapter_returns_timestamped_real_model_interface_output(tmp_path):
-    weights = tmp_path / "custom.pt"
-    weights.write_bytes(b"fixture placeholder; loader is injected")
-    engine = InferenceEngine(inference_settings(weights), model_loader=lambda _path, _device: FixtureDetector())
-    assert engine.initialize()["status"] == "available"
-    captured_at = datetime.now(timezone.utc)
-    result = engine.process(Frame(7, captured_at, 4.2, object(), b"jpeg"))
-
-    assert result.frame_sequence == 7
-    assert result.timestamp == captured_at
-    assert result.detections == [Detection(0, "eyes_closed", 0.91, [1.0, 2.0, 8.0, 9.0])]
-    assert result.latency_ms >= 0
-    assert engine.status()["device"] == "cpu"
-
-
-def test_missing_model_never_invokes_detector_or_returns_fixture_detections(tmp_path):
-    loader_calls = []
-    engine = InferenceEngine(
-        inference_settings(tmp_path / "missing.pt"),
-        model_loader=lambda *args: (loader_calls.append(args) or FixtureDetector()),
-    )
-
-    assert engine.initialize()["status"] == "unavailable"
-    assert engine.status()["unavailable_reason"] == "model_weights_missing"
-    assert engine.process(Frame(1, datetime.now(timezone.utc), 1, object(), None)) is None
-    assert loader_calls == []
-
-
-def test_model_class_map_must_match_loaded_weights(tmp_path):
-    weights = tmp_path / "custom.pt"
-    weights.write_bytes(b"fixture weights path")
-    settings = inference_settings(weights)
-    settings.model_class_map = {"unapproved-class": {"driver_state": "attentive"}}
-    engine = InferenceEngine(settings, model_loader=lambda _path, _device: FixtureDetector())
-
-    assert engine.initialize()["unavailable_reason"] == "class_map_invalid"
-
-
-def test_configured_cuda_without_runtime_is_reported_unavailable(monkeypatch, tmp_path):
-    import sys
-
-    weights = tmp_path / "custom.pt"
-    weights.write_bytes(b"fixture weights path")
-    settings = inference_settings(weights)
-    settings.ai_device = "cuda"
-    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
-    engine = InferenceEngine(settings, model_loader=lambda _path, _device: FixtureDetector())
-
-    assert engine.initialize()["unavailable_reason"] == "cuda_device_unavailable"
 
 
 def active_trip_repository(tmp_path: Path):
@@ -140,19 +75,20 @@ def test_temporal_events_use_detection_timestamps_and_mark_interruption(tmp_path
 def test_unmapped_or_below_threshold_detections_cannot_create_safety_events(tmp_path):
     repository, trip_uuid = active_trip_repository(tmp_path)
     start = datetime.now(timezone.utc)
+    policy = {"eyes_closed": {
+        "driver_state": "dangerous", "confidence_threshold": 0.95,
+        "minimum_duration_seconds": 0.0, "clear_after_seconds": 1.0,
+        "cooldown_seconds": 1.0, "param": "health", "subparam": "fatigue",
+        "detail": "eyes_closed", "severity": 3,
+    }}
     detection = Detection(13, "unknown_model_class", 0.99, [0, 0, 1, 1])
-    processor = make_event_processor(repository)
+    processor = make_event_processor(repository, policy)
     processor.process(result(start, [detection]), trip_uuid)
 
     assert processor.snapshot(start)["driver_status"] == "unknown"
     assert repository.list_events(trip_uuid, 50, None)["items"] == []
 
-    mapped = make_event_processor(repository, {"eyes_closed": {
-        "driver_state": "dangerous", "confidence_threshold": 0.95,
-        "minimum_duration_seconds": 0.0, "clear_after_seconds": 1.0,
-        "cooldown_seconds": 1.0, "param": "health", "subparam": "fatigue",
-        "detail": "eyes_closed", "severity": 3,
-    }})
+    mapped = make_event_processor(repository, policy)
     mapped.process(result(start, [Detection(0, "eyes_closed", 0.8, [0, 0, 1, 1])]), trip_uuid)
     assert mapped.snapshot(start)["driver_status"] == "unknown"
     assert repository.list_events(trip_uuid, 50, None)["items"] == []
@@ -216,14 +152,67 @@ def test_cooldown_rate_limits_alerts_without_dropping_confirmed_events(tmp_path)
 
 def test_attentive_state_clears_immediately_when_its_mapped_class_disappears(tmp_path):
     repository, trip_uuid = active_trip_repository(tmp_path)
-    processor = make_event_processor(repository, {"attentive_face": {
+    processor = make_event_processor(repository, {"eyes_open": {
         "driver_state": "attentive", "confidence_threshold": 0.7,
         "minimum_duration_seconds": 0.0, "clear_after_seconds": 5.0,
         "cooldown_seconds": 0.0,
     }})
     start = datetime.now(timezone.utc)
-    processor.process(result(start, [Detection(0, "attentive_face", 0.95, [0, 0, 1, 1])]), trip_uuid)
+    processor.process(result(start, [Detection(0, "eyes_open", 0.95, [0, 0, 1, 1])]), trip_uuid)
     assert processor.snapshot(start)["driver_status"] == "attentive"
 
     processor.process(result(start + timedelta(milliseconds=100), [], 2), trip_uuid)
     assert processor.snapshot(start + timedelta(milliseconds=100))["driver_status"] == "unknown"
+
+
+def test_persisted_event_uses_the_detection_model_provenance(tmp_path):
+    repository, trip_uuid = active_trip_repository(tmp_path)
+    processor = make_event_processor(repository, {"eyes_closed": {
+        "driver_state": "warning", "confidence_threshold": 0.0,
+        "minimum_duration_seconds": 0.0, "clear_after_seconds": 0.0,
+        "cooldown_seconds": 0.0, "param": "health", "subparam": "fatigue",
+        "detail": "eyes_closed", "severity": 2,
+    }})
+    at = datetime.now(timezone.utc)
+    detection = Detection(1, "eyes_closed", 0.96, [1, 2, 8, 9], "drowsiness", "EfficientNet-B0")
+    processor.process(result(at, [detection]), trip_uuid)
+    processor.finish_trip(trip_uuid, at + timedelta(seconds=1), interrupted=False)
+
+    with repository.database.connection() as connection:
+        event = connection.execute("SELECT model_name,model_version,source FROM events WHERE trip_uuid=?", (trip_uuid,)).fetchone()
+    assert event is not None
+    assert event["model_name"] == "EfficientNet-B0"
+    assert event["model_version"] is None
+    assert event["source"] == "edge-dms"
+
+
+def test_default_config_does_not_warn_on_unvalidated_model_output(tmp_path, monkeypatch):
+    for name in (
+        "AIDAS_CONFIG", "AIDAS_BEHAVIOR_MODEL_PATH", "AIDAS_DROWSINESS_MODEL_PATH",
+        "AIDAS_FACE_DETECTOR_MODEL_PATH", "AIDAS_AI_PROVIDER", "AIDAS_AI_DEVICE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    settings = load_settings(PROJECT_ROOT / "config.yaml")
+    repository, trip_uuid = active_trip_repository(tmp_path)
+    processor = make_event_processor(repository, settings.model_class_map)
+    at = datetime.now(timezone.utc)
+
+    processor.process(result(at, [Detection(1, "eyes_closed", 0.99, [1, 2, 8, 9], "drowsiness", "EfficientNet-B0")]), trip_uuid)
+
+    assert processor.snapshot(at)["driver_status"] == "unknown"
+    persisted_events = repository.list_events(trip_uuid, 50, None)
+    assert persisted_events is not None
+    assert persisted_events["items"] == []
+
+
+def test_class_map_rejects_labels_not_emitted_by_models(tmp_path):
+    repository, _trip_uuid = active_trip_repository(tmp_path)
+    invalid_label_rule = {
+        "driver_state": "warning", "confidence_threshold": 0.7,
+        "minimum_duration_seconds": 0.0, "clear_after_seconds": 1.0,
+        "cooldown_seconds": 0.0, "param": "health", "subparam": "distraction",
+        "detail": "distraction", "severity": 2,
+    }
+
+    with pytest.raises(ValueError, match="supported model class"):
+        make_event_processor(repository, {"unapproved-class": invalid_label_rule})

@@ -81,8 +81,8 @@ class Runtime:
 
     async def run(self) -> None:
         self.sync.start()
-        self.camera.start()
         self.inference.initialize()
+        self.camera.start()
         self.inference.start(self.camera)
         if self.settings.telemetry_mode == "simulator":
             self.simulator_task = asyncio.create_task(self._simulator_loop(), name="edge-telemetry-simulator")
@@ -176,12 +176,7 @@ class Runtime:
         return {
             **inference,
             **driver,
-            "model_status": (
-                "available" if inference["status"] == "available"
-                else "not_configured" if inference["unavailable_reason"] == "model_weights_not_configured"
-                else "missing" if inference["unavailable_reason"] == "model_weights_missing"
-                else "error"
-            ),
+            "model_status": inference["model_status"],
             "camera_status": camera["status"],
             "camera_unavailable_reason": camera["unavailable_reason"],
             "camera_source": camera["source"],

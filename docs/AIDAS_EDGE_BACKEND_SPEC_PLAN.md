@@ -1,10 +1,10 @@
 # AiDAS Edge — Backend Specification & Implementation Plan
 
 **Version:** 0.4 (standalone, simulation-first Alpha)
-**Date:** 2026-12-04  
+**Date:** 2026-12-05
 **Companion:** `AIDAS_EDGE_UI_SPEC_PLAN.md`  
 **Implementation workspace:** `~/projects/aidas-edge` only. This specification is self-contained; all required behavior and wire contracts are defined below.  
-**Status:** BE-1, BE-2, and BE-3 implementation is integrated. Full backend suite: 55 passed. The consolidated `linux/amd64` image built and passed a temporary-data runtime smoke covering REST, WebSocket, simulated trip lifecycle, replay-camera recording, MP4 Range playback, honest missing-model/not-configured states, and persistence across container restart. The in-project receiver fixture verifies retries, ACKs, and direct streamed object upload. A deployed Platform/S3 endpoint, trained YOLO26n weights, physical camera performance, and Jetson operation remain unverified.
+**Status:** BE-1, BE-2, and BE-3 remain integrated. AI-1 has been verified with all three local ONNX model files on x86 CPU; the final backend suite is 81 passed, frontend tests/typecheck/build passed, and the x86 Docker/API/browser evidence is recorded under Task 3. Model loading/runtime only: accuracy, physical-camera behavior, safety validation, Jetson/TensorRT, and deployed Platform/S3 remain unverified.
 
 ## 1. Scope and constraints
 
@@ -395,7 +395,7 @@ Sequencing: BE-1 before real UI integration; UI-1 can proceed against agreed con
 
 **Goal:** Add camera capture, optional YOLO26n inference, timestamp-based event processing, trip-scoped FFmpeg recording, live preview/playback and real health metrics without changing the BE-1 contracts.
 
-**Status:** Implemented and verified on x86 Docker with an explicitly named generated replay video. No trained weights, physical camera, or Jetson device was supplied; the shipped class map remains empty and no production detections/events are asserted.
+**Status:** Implemented and verified on x86 Docker with an explicitly named generated replay video. At the BE-2 checkpoint, no trained weights or physical camera were supplied; AI-1 later verified the locally mounted ONNX weights load on x86 CPU. Accuracy, physical-camera behavior and Jetson operation remain unverified; no production detections/events or safety claims are asserted.
 
 **Implementation sequence and test-first gates:**
 
@@ -412,7 +412,44 @@ Sequencing: BE-1 before real UI integration; UI-1 can proceed against agreed con
 
 **Review focus:** `test_camera_single_owner_and_latest_frame`; `test_missing_model_is_unavailable_without_detector_output`; `test_temporal_event_uses_capture_timestamps_and_marks_interruption`; `test_ai_events_and_logs_persist_with_stable_ids`; `test_video_segments_finalize_and_survive_restart`; `test_video_endpoint_supports_range_requests`; `test_websocket_publishes_ai_status_and_logs`; `test_health_metrics_are_measured_or_null`.
 
-**Open hardware/configuration gates:** Actual YOLO26n accuracy is unverified until approved weights and class mapping are mounted. Physical camera recovery/performance and Jetson CUDA/GPU/temperature readings remain unverified until tested on target hardware. Confidence thresholds, duration rules, cooldown, retention and disk reserve remain configuration-owned; no safety values are enabled by default. Audible alert output is not implemented; the backend publishes driver alert state changes over the shared WebSocket for a future UI consumer.
+**Open hardware/configuration gates:** Local YOLO26n, YuNet and EfficientNet-B0 weights and the supplied class/preprocessing contracts are mounted and inference-load-verified on x86; model accuracy, representative-driver validation and calibration remain unverified. Physical camera recovery/performance and Jetson CUDA/TensorRT/GPU/temperature readings require target hardware. Confidence thresholds, duration rules, cooldown, retention and disk reserve remain configuration-owned; no safety values are enabled by default. Audible alert output is not implemented; the backend publishes driver alert state changes over the shared WebSocket for a future UI consumer.
+
+### Task 3 — AI-1 ONNX inference and x86 final verification
+
+**Status:** [x] Verified on x86 CPU with the three locally supplied ONNX models. Full backend/frontend/build, Docker E2E and the 12-case browser viewport matrix passed. This confirms loading and runtime behavior only—not accuracy, safety, physical-camera performance or target-device readiness.
+
+**Startup race fix:** The initial Docker E2E exposed concurrent OpenCV/model initialization (`model_load_failed:ImportError`, `opencv_unavailable`). `test_runtime_initializes_inference_before_starting_camera_workers` was RED before the fix and GREEN after `Runtime.run` initializes inference before camera workers.
+
+**Dependency regression fixed:** A fresh image resolving `opentelemetry-api==1.46.0` returned HTTP 500 from FastAPI native telemetry (`get_logger` call signature mismatch) and failed its health check. The tested compatible pair is now pinned in `backend/requirements.txt`: FastAPI 0.165.1 and OpenTelemetry API 1.45.3. The final container served health/API requests successfully with FastAPI 0.165.1, Starlette 1.10.0 and OpenTelemetry API 1.45.3.
+
+**Model artifacts:** The three local files matched the supplied checksum manifest values; no model weights were downloaded or retrained. The manifest's B_best path (`models/behaviour/B_best.onnx`) differs from the actual mounted path (`models/B_best.onnx`), but the SHA-256 matches; do not duplicate or relocate the file.
+- YOLO26n `models/B_best.onnx`: `dc9e6eb99688cd70bb55db6611601c56e22c53440c72c849d558447034fa72f6`
+- YuNet `models/face_detector/face_detection_yunet_2023mar.onnx`: `8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4`
+- EfficientNet-B0 `models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx`: `f4f79633551d196a7925defd7964f8fa7f54eeeec527c7833ba6456ff0063110`
+
+**Benchmark conditions:** AMD Ryzen 5 5600 (6 cores/12 threads), x86_64; NVIDIA RTX 4060 Ti present but unused. Python 3.11, ONNX Runtime 1.32.0; CPUExecutionProvider for both ONNX models. Synthetic black 640×480 BGR input; one session initialization warm-up plus three discarded calls, then 30 measured samples per component; ORT sequential/intra-op 1 thread, OpenCV 5.1.0/12 threads. FPS is measured throughput; latency is mean/p50/p95. No accuracy claim.
+- YOLO26n behavior only: 17.293 FPS; 57.292/57.279/57.597 ms.
+- YuNet face detection only, OpenCV DNN CPU: 310.018 FPS; 3.224/3.183/3.443 ms; zero faces on black input.
+- EfficientNet-B0, test-only synthetic face box/ROI: 85.326 FPS; 11.169/11.173/11.265 ms. Synthetic ROI output was `eyes_closed`, confidence 0.456855; this is not a real-face result or accuracy evidence.
+- Sequential YOLO26n + YuNet path on black input: 10.503 FPS; combined 95.165/96.225/98.138 ms. YuNet found no face, so EfficientNet was correctly not invoked.
+
+**Verification gates:** focused ONNX tests 21 passed; full backend suite 81 passed; frontend tests 6 passed; TypeScript typecheck passed; production Vite build passed (929 modules, 1.41 s). The final `linux/amd64` Docker image is `sha256:3d1b316ef7bb18ba6050feaede411c3a3932c16ebf99b644b5a3c531c8f230fa`. The image contains no model weights; Docker E2E mounted the local models read-only. `AIDAS_AI_PROVIDER` was absent from image/container environment and the embedded `config.yaml` selected CPU with an empty `ai.class_map`. The container was healthy and published to host loopback; API readback showed both pipelines `available` on CPU, behavior 4.999 FPS/55.534 ms, camera `available`, MJPEG HTTP 200 with JPEG data, YuNet no-face latency 4.699 ms, no behavior detections, and driver/confidence `unknown`/`null`. Telemetry was simulator-sourced; sync was `not_configured` and Platform was unreachable, so this is not Platform/S3 verification.
+
+**Class-map/status regressions:** `model_status` is `available` only when both pipelines are ready; class-map labels outside the fixed YOLO26n/YuNet+EfficientNet output labels are rejected. The invalid-label test was observed RED (`DID NOT RAISE`) before validation and GREEN after. Tests confirm the default `ai.class_map` is empty and an unknown incoming label is inert even when a valid map is configured; below-threshold detections also create no event. The REST contract test asserts the complete frontend `AIStatus` key set and empty detection arrays when models are not configured.
+
+**Provider/runtime regressions:** An explicit `cuda` or `tensorrt` request is accepted only when the created ONNX session reports that provider as primary. The runtime disables ONNX Runtime's whole-session automatic failover for explicit accelerator requests while retaining the lower-priority CPU provider for operators the accelerator does not implement. Parameterized CPU-only-session regressions were RED before the guard and GREEN after; a separate CUDA-session test confirms failover is disabled. ONNX Runtime 1.32.0 exposes `disable_fallback`; this host has only Azure/CPU providers, so CUDA/TensorRT hardware execution remains unverified.
+
+**Decoder/concurrency regressions:** Behavior NMS is class-aware: a RED/GREEN test preserves overlapping detections from different classes while the existing same-class duplicate test still suppresses them. The drowsiness FPS history append now shares the lock used by status snapshots; a lock-tracking regression was RED before and GREEN after.
+
+**Browser matrix:** Dashboard, AI Monitor, Trips and Sync were loaded in the final x86 Docker image at 800×450, 1024×576 and 1280×720 (12/12). Verified CSS viewport and document/page layout within bounds, AI camera preview, and a 50-row synthetic log list that was genuinely scrollable at every tested size. The synthetic black replay and empty Trips/Sync are fixtures, not production data or real-driver evidence.
+
+**Stale UI regression:** A synthetic old-status response with stale behavior, drowsiness and camera diagnostics was observed RED in the browser (cached reasons were rendered) and GREEN in the final production bundle: stale reasons/metrics are suppressed; the UI shows waiting text, driver `Unknown`, confidence `—`. Screenshot: `ui-screenshots-final-20261205/AI1-final-ai-stale-800x450.png`.
+
+**Failure behavior:** A frame-level ONNX execution exception fail-stops only the affected pipeline, marks it `error` and leaves the other pipeline operating; automatic retry is intentionally not implemented because a failed session may be corrupted. Unexpected exceptions escaping frame processing are logged once until recovery and the worker continues with the next frame. Recovery from an ONNX session failure currently requires restarting the Edge process; no automatic reinitialization/retry is exposed. An approved recovery policy is still an operational requirement before deployment.
+
+**Evidence artifacts:** Execution log and JSONL checkpoints are retained at `~/.hermes/cache/scratch/aidas-ai1-verify-iWPAZ0/AI1-final-execution.log` and `AI1-final-checkpoints.jsonl`; final browser screenshots are in `ui-screenshots-final-20261205/`. These local artifacts are not committed.
+
+**Limits:** No physical camera, real-driver, inference-accuracy, road-safety, Jetson/CUDA/TensorRT or deployed Platform/S3 verification was performed. `backend/requirements.txt` pins `onnxruntime==1.32.0`; the checked-in `Dockerfile.jetson` has not been built on target, so its provider/package compatibility must be reconciled with a supported NVIDIA Jetson runtime before deployment. The supplied model package is marked research-only/non-safety; production use requires owner-approved licensing and validation.
 
 ## 11. Acceptance tests / release gates
 
@@ -449,7 +486,7 @@ Performance gate: record actual capture/inference/preview FPS, latency distribut
 Definition of done: source and companion contract aligned; actual build/tests and relevant integration run; data retention/security states verified; README and sample config complete; test artifacts cleaned or intentionally retained/documented; clean intended git diff. Report actual commit/status, failed tests and deferred work. Do not mark production/Jetson ready based on laptop tests.
 
 Open decisions (block only relevant features):
-1. Final model weights, DMS class map, temporal thresholds, validation dataset and acceptable performance. YOLO26n training not part of this backend plan unless separately authorized.
+1. Local ONNX weights/class order are available and load-verified; owner-approved labeled validation data, accuracy targets, calibrated DMS class map/temporal thresholds and safety criteria remain open. YOLO26n training is not part of this backend plan unless separately authorized.
 2. Exact laptop OS/GPU, Python environment; Jetson compatibility and TensorRT path not verified. Camera access and display resolution unknown; GNSS/vehicle hardware is explicitly not required for Alpha.
 3. Receiving Platform endpoint and credentials; actual receiver availability and authorization for separate integration work. Edge workspace is `~/projects/aidas-edge`; do not overwrite uncommitted work.
 4. Video privacy consent, retention period, disk reserve, identity provisioning, credentials/TLS/network deployment. No recording outside trip or audio by default.

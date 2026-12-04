@@ -30,10 +30,18 @@ class Settings:
     camera_width: int
     camera_height: int
     camera_fps: int
-    model_path: Path | None
+    model_path: Path | None  # Legacy settings compatibility; the ONNX runtime does not load .pt files.
     model_class_map: dict[str, Any]
     server_host: str
     server_port: int
+    behavior_model_path: Path | None = None
+    drowsiness_model_path: Path | None = None
+    face_detector_model_path: Path | None = None
+    inference_provider: str = "cpu"
+    inference_threads: int = 1
+    behavior_confidence_threshold: float = 0.25
+    behavior_nms_iou_threshold: float = 0.7
+    yunet_score_threshold: float = 0.6
     camera_reconnect_seconds: float = 1.0
     camera_loop_file: bool = False
     camera_preview_fps: float = 10.0
@@ -85,13 +93,25 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         raise ValueError("Invalid telemetry, speed, or server configuration")
 
     data_dir = _resolve_path(os.getenv("AIDAS_DATA_DIR", raw.get("data_dir", "data/runtime")), root)
-    model_value = os.getenv("AIDAS_MODEL_PATH", ai.get("model_path"))
+    behavior_model_value = os.getenv("AIDAS_BEHAVIOR_MODEL_PATH", ai.get("behavior_model_path", "models/B_best.onnx"))
+    drowsiness_model_value = os.getenv(
+        "AIDAS_DROWSINESS_MODEL_PATH", ai.get("drowsiness_model_path", "models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx"),
+    )
+    face_model_value = os.getenv(
+        "AIDAS_FACE_DETECTOR_MODEL_PATH", ai.get("face_detector_model_path", "models/face_detector/face_detection_yunet_2023mar.onnx"),
+    )
     source_value: Any = os.getenv("AIDAS_CAMERA_SOURCE", camera.get("source", 0))
     if isinstance(source_value, str) and source_value.isdecimal():
         source_value = int(source_value)
     elif isinstance(source_value, str) and not Path(source_value).is_absolute():
         source_value = str(_resolve_path(source_value, root))
-    device = os.getenv("AIDAS_AI_DEVICE", ai.get("device", "auto"))
+    legacy_device = os.getenv("AIDAS_AI_DEVICE", ai.get("device", "auto"))
+    provider_fallback = legacy_device if "device" in ai or "AIDAS_AI_DEVICE" in os.environ else "cpu"
+    provider = os.getenv("AIDAS_AI_PROVIDER", ai.get("provider", provider_fallback))
+    inference_threads = int(os.getenv("AIDAS_INFERENCE_THREADS", ai.get("inference_threads", 1)))
+    behavior_confidence = float(os.getenv("AIDAS_BEHAVIOR_CONFIDENCE_THRESHOLD", ai.get("behavior_confidence_threshold", 0.25)))
+    behavior_iou = float(os.getenv("AIDAS_BEHAVIOR_NMS_IOU_THRESHOLD", ai.get("behavior_nms_iou_threshold", 0.7)))
+    yunet_threshold = float(os.getenv("AIDAS_YUNET_SCORE_THRESHOLD", ai.get("yunet_score_threshold", 0.6)))
     preview_fps = float(os.getenv("AIDAS_CAMERA_PREVIEW_FPS", camera.get("preview_fps", 10)))
     camera_reconnect = float(os.getenv("AIDAS_CAMERA_RECONNECT_SECONDS", camera.get("reconnect_seconds", 1)))
     recording_segment = int(os.getenv("AIDAS_RECORDING_SEGMENT_SECONDS", recording.get("segment_seconds", 60)))
@@ -116,7 +136,10 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     if loop_value.lower() not in {"true", "false", "1", "0"}:
         raise ValueError("AIDAS_CAMERA_LOOP_FILE must be true or false")
     if (
-        device not in {"auto", "cpu", "cuda"}
+        provider not in {"cpu", "auto", "cuda", "tensorrt"}
+        or legacy_device not in {"auto", "cpu", "cuda"}
+        or not 1 <= inference_threads <= 32
+        or not all(math.isfinite(value) and 0 <= value <= 1 for value in (behavior_confidence, behavior_iou, yunet_threshold))
         or not all(math.isfinite(value) and value > 0 for value in (preview_fps, camera_reconnect, ai_stale_timeout))
         or preview_fps > 15
         or recording_segment < 1
@@ -132,7 +155,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         or camera_height < 1
         or not 1 <= camera_fps <= 120
     ):
-        raise ValueError("Invalid camera, recording, or AI configuration")
+        raise ValueError("Invalid camera, recording, or AI provider/threshold configuration")
     server_host = os.getenv("AIDAS_HOST", server.get("host", "127.0.0.1"))
     try:
         loopback = ipaddress.ip_address(server_host).is_loopback
@@ -158,10 +181,18 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         camera_width=camera_width,
         camera_height=camera_height,
         camera_fps=camera_fps,
-        model_path=_resolve_path(model_value, root) if model_value else None,
+        model_path=None,
         model_class_map=class_map,
         server_host=server_host,
         server_port=port,
+        behavior_model_path=_resolve_path(behavior_model_value, root) if behavior_model_value else None,
+        drowsiness_model_path=_resolve_path(drowsiness_model_value, root) if drowsiness_model_value else None,
+        face_detector_model_path=_resolve_path(face_model_value, root) if face_model_value else None,
+        inference_provider=provider,
+        inference_threads=inference_threads,
+        behavior_confidence_threshold=behavior_confidence,
+        behavior_nms_iou_threshold=behavior_iou,
+        yunet_score_threshold=yunet_threshold,
         camera_reconnect_seconds=camera_reconnect,
         camera_loop_file=loop_value.lower() in {"true", "1"},
         camera_preview_fps=preview_fps,
@@ -169,7 +200,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         recording_segment_seconds=recording_segment,
         recording_bitrate_bps=recording_bitrate,
         recording_disk_reserve_bytes=recording_reserve,
-        ai_device=device,
+        ai_device=legacy_device,
         ai_stale_timeout_seconds=ai_stale_timeout,
         ai_model_version=ai.get("model_version"),
         ai_log_max_rows=ai_log_max_rows,

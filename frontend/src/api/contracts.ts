@@ -18,17 +18,46 @@ export interface AIStatus {
   status: string;
   model_name: string | null;
   model_version: string | null;
-  model_status: 'available' | 'not_configured' | 'missing' | 'error' | string;
+  model_status: 'available' | 'partial' | 'not_configured' | 'missing' | 'error' | string;
   unavailable_reason: string | null;
   driver_status: DriverStatus;
   confidence: number | null;
   inference_fps: number | null;
   latency_ms: number | null;
+  behavior_model_name: string | null;
+  behavior_model_status: string;
+  behavior_unavailable_reason: string | null;
+  behavior_provider: string | null;
+  behavior_inference_fps: number | null;
+  behavior_latency_ms: number | null;
+  behavior_detections: Detection[];
+  drowsiness_model_name: string | null;
+  face_detector_name: string | null;
+  drowsiness_model_status: string;
+  drowsiness_unavailable_reason: string | null;
+  drowsiness_provider: string | null;
+  drowsiness_state: string;
+  drowsiness_confidence: number | null;
+  drowsiness_face_detected: boolean | null;
+  drowsiness_face_bbox: number[] | null;
+  drowsiness_inference_fps: number | null;
+  drowsiness_latency_ms: number | null;
+  drowsiness_detections: Detection[];
   camera_status: string;
   camera_unavailable_reason: string | null;
   camera_captured_fps: number | null;
   updated_at: string;
   source: string | null;
+}
+
+export interface Detection {
+  class_id: number;
+  class_name: string;
+  confidence: number;
+  bbox: [number, number, number, number];
+  pipeline: 'behavior' | 'drowsiness' | string;
+  model_name: string;
+  model_version: string | null;
 }
 
 export interface AILog {

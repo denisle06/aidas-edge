@@ -1,9 +1,9 @@
 # AiDAS Edge — UI Specification & Implementation Plan
 
 **Version:** 0.2 (Alpha design baseline)
-**Date:** 2026-12-04  
+**Date:** 2026-12-05
 **Companion:** `AIDAS_EDGE_BACKEND_SPEC_PLAN.md`  
-**Status:** The four React/MUI pages and shared REST/WebSocket client are implemented and integrated. Six frontend API tests, TypeScript typecheck, and production build pass. Browser checks against the Docker-served app verified all four pages at 1024×576, 800×450, and 1280×720 without document overflow; manual Start/End Trip exercised the real local API. Local Roboto font bundling and physical-screen readability remain unverified. The deployed Platform, hardware and road-safety gates remain separate.
+**Status:** The four React/MUI pages and shared REST/WebSocket client are integrated. All 6 frontend API tests, TypeScript typecheck and production build (929 modules) pass. The final Docker-served browser matrix verified Dashboard, AI Monitor, Trips and Sync at 800×450, 1024×576 and 1280×720 (12/12) with no document/page overflow. AI Monitor used live local CPU pipeline status, showed no-face/Unknown with confidence and classifier FPS unavailable, and had a scrollable log panel. A separate synthetic null-face response verified the explicit “Waiting for a current face result” UI instead of placeholder metrics. Final screenshots are retained locally in `~/.hermes/cache/scratch/aidas-ai1-verify-iWPAZ0/ui-screenshots-final-20261205/`. Manual Start/End Trip exercised the real local API. Physical-screen readability, real-camera/accuracy/safety, Jetson/TensorRT and deployed Platform/S3 remain unverified.
 
 ## 1. Product scope and fixed decisions
 
@@ -214,6 +214,14 @@ All four pages integrated with backend, mock-only values removed from default ru
 ## 9. Open decisions and dependencies
 
 - Actual touchscreen resolution, pixel density, OS scaling and physical readability.
-- Trained YOLO26n class map and confidence/temporal thresholds (backend-owned). Current example labels are illustrative, not guaranteed model outputs.
+- Supplied YOLO26n class order and local checksums are verified for x86 inference; owner-approved accuracy data, calibrated confidence/temporal thresholds and safety validation remain open. Model outputs are not safety determinations.
 - Driver identity provisioning (Alpha config default), privacy and retention duration, deployment network/TLS.
 - Exact package versions and GPU/Jetson compatibility after environment inspection. No package version or physical screen measurement is implied by this specification.
+
+## 10. AI-1 browser verification record
+
+- On 2026-12-05, Dashboard, AI Monitor, Trips and Sync were loaded in the final x86 Docker image at 800×450, 1024×576 and 1280×720. All 12 route/viewport combinations had matching CSS viewport dimensions and no document or page-layout overflow.
+- AI Monitor rendered the local CPU-backed YOLO26n and YuNet/EfficientNet-B0 pipeline states. On the synthetic black replay, YOLO26n reported 4.999 FPS and 55.534 ms, with zero detections; YuNet found no face, so driver state remained `Unknown`, confidence and EfficientNet classifier FPS were unavailable, and the UI correctly displayed “No face detected · cannot assess.”
+- The AI log list used `overflow-y:auto` and was genuinely scrollable at all three sizes with 50 synthetic fixture rows. The camera preview loaded the looped 640×480 replay. This does not verify a physical camera or model accuracy.
+- A synthetic stale `/api/ai/status` response with outdated behavior, drowsiness, and camera diagnostics was exercised against the final production bundle at 800×450. The UI suppressed cached reasons/metrics, showed waiting text, driver `Unknown`, confidence `—`, and a stale-camera notice; screenshot is `ui-screenshots-final-20261205/AI1-final-ai-stale-800x450.png`.
+- Trips and Sync showed empty local history/queue; Sync receiver was `not_configured`. No deployed Platform/S3, real driver, Jetson/TensorRT, road-safety or physical-display verification is implied. Screenshots were captured as verification evidence; no report artifact was added to the repository.

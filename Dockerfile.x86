@@ -6,7 +6,8 @@ COPY frontend/ ./
 RUN npm run build
 
 FROM python:3.11-slim-bookworm AS runtime
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIDAS_CONTAINER=1 AIDAS_HOST=0.0.0.0 AIDAS_DATA_DIR=/data AIDAS_MODEL_PATH=/models/driver-dms.pt
+# This is a container-internal bind; scripts/start.sh publishes the host port on 127.0.0.1.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIDAS_CONTAINER=1 AIDAS_HOST=0.0.0.0 AIDAS_DATA_DIR=/data AIDAS_BEHAVIOR_MODEL_PATH=/models/B_best.onnx AIDAS_DROWSINESS_MODEL_PATH=/models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx AIDAS_FACE_DETECTOR_MODEL_PATH=/models/face_detector/face_detection_yunet_2023mar.onnx
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/backend
@@ -17,6 +18,7 @@ RUN python -m pip install --no-cache-dir --index-url https://download.pytorch.or
 COPY backend/app ./app
 COPY config.yaml /app/config.yaml
 COPY --from=frontend-build /frontend/dist /app/frontend/dist
+# Model weights intentionally stay out of the image; the launcher mounts /models read-only.
 RUN mkdir -p /data/videos /models
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/system/health', timeout=3)"]

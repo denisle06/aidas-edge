@@ -8,11 +8,12 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from ..storage.repository import Repository
-from .inference import InferenceResult
+from .inference import BEHAVIOR_CLASSES, DROWSINESS_CLASSES, InferenceResult
 from .telemetry.source import utc_iso
 
 
 _DRIVER_STATES = {"attentive", "warning", "dangerous"}
+_SUPPORTED_MODEL_LABELS = frozenset((*BEHAVIOR_CLASSES, *DROWSINESS_CLASSES))
 _STATE_PRIORITY = {"unknown": 0, "attentive": 1, "warning": 2, "dangerous": 3}
 
 
@@ -28,6 +29,8 @@ def validate_class_map(class_map: dict[str, Any]) -> None:
     for label, rule in class_map.items():
         if not isinstance(label, str) or not label or not isinstance(rule, dict):
             raise ValueError("Each ai.class_map entry must map a model label to a rule object")
+        if label not in _SUPPORTED_MODEL_LABELS:
+            raise ValueError(f"ai.class_map label {label!r} is not a supported model class")
         if rule.get("driver_state") not in _DRIVER_STATES:
             raise ValueError(f"class_map rule {label!r} must set driver_state to attentive, warning, or dangerous")
         threshold = rule.get("confidence_threshold")
@@ -53,6 +56,8 @@ class _Episode:
     started_at: datetime
     last_detected_at: datetime
     confidence: float
+    model_name: str
+    model_version: str | None
     confirmed: bool = False
     absent_since: datetime | None = None
 
@@ -100,7 +105,10 @@ class EventProcessor:
                 self._last_confidence = max(self._last_confidence or 0.0, detection.confidence)
                 episode = self._episodes.get(label)
                 if episode is None:
-                    episode = _Episode(label, rule, trip_uuid, result.timestamp, result.timestamp, detection.confidence)
+                    episode = _Episode(
+                        label, rule, trip_uuid, result.timestamp, result.timestamp,
+                        detection.confidence, detection.model_name, detection.model_version,
+                    )
                     self._episodes[label] = episode
                 else:
                     episode.last_detected_at = result.timestamp
@@ -165,8 +173,8 @@ class EventProcessor:
                 "param": rule["param"], "subparam": rule["subparam"], "detail": rule.get("detail"),
                 "severity": int(rule["severity"]), "duration_seconds": duration,
                 "confidence": episode.confidence, "lat": sample["lat"] if sample else None,
-                "lon": sample["lon"] if sample else None, "model_name": self.model_name,
-                "model_version": self.model_version, "source": "edge-dms",
+                "lon": sample["lon"] if sample else None, "model_name": episode.model_name,
+                "model_version": episode.model_version, "source": "edge-dms",
                 "truncated": truncated, "class_name": episode.label,
             })
             if self.publish:

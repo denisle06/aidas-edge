@@ -1,7 +1,10 @@
-fastapi
+# FastAPI 0.165.1 passes OpenTelemetry logger metadata positionally; keep the known-compatible API until upstream fixes the 1.46 signature mismatch.
+fastapi==0.165.1
+opentelemetry-api==1.45.3
 uvicorn[standard]
 PyYAML
 python-dotenv
 psutil
 httpx==0.28.1
+onnxruntime==1.32.0
 

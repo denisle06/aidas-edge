@@ -3,7 +3,7 @@
 **Version:** 0.2 (Alpha design baseline)
 **Date:** 2026-12-04  
 **Companion:** `AIDAS_EDGE_BACKEND_SPEC_PLAN.md`  
-**Status:** Design approved in principle; Task 1 verifies the static-serving boundary. The four UI pages remain unimplemented. Unresolved parameters are listed in §9.
+**Status:** The four React/MUI pages and shared REST/WebSocket client are implemented and integrated. Six frontend API tests, TypeScript typecheck, and production build pass. Browser checks against the Docker-served app verified all four pages at 1024×576, 800×450, and 1280×720 without document overflow; manual Start/End Trip exercised the real local API. Local Roboto font bundling and physical-screen readability remain unverified. The deployed Platform, hardware and road-safety gates remain separate.
 
 ## 1. Product scope and fixed decisions
 

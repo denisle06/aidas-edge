@@ -4,7 +4,7 @@
 **Date:** 2026-12-04  
 **Companion:** `AIDAS_EDGE_UI_SPEC_PLAN.md`  
 **Implementation workspace:** `~/projects/aidas-edge` only. This specification is self-contained; all required behavior and wire contracts are defined below.  
-**Status:** BE-1 and BE-2 implementation and x86 Docker verification passed. Actual YOLO26n accuracy, physical camera performance, and Jetson operation remain hardware/model-unverified. Platform integration remains separate work.
+**Status:** BE-1, BE-2, and BE-3 implementation is integrated. Full backend suite: 55 passed. The consolidated `linux/amd64` image built and passed a temporary-data runtime smoke covering REST, WebSocket, simulated trip lifecycle, replay-camera recording, MP4 Range playback, honest missing-model/not-configured states, and persistence across container restart. The in-project receiver fixture verifies retries, ACKs, and direct streamed object upload. A deployed Platform/S3 endpoint, trained YOLO26n weights, physical camera performance, and Jetson operation remain unverified.
 
 ## 1. Scope and constraints
 

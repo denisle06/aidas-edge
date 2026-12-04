@@ -1,0 +1,114 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Button, Typography } from '@mui/material';
+import { getPage } from '../../api/client';
+import { useApiResource, isFreshTimestamp, resourceState } from '../../api/useApiResource';
+import type { AIStatus, AILog, CursorPage } from '../../api/contracts';
+import type { ConnectionState } from '../../realtime/RealtimeProvider';
+import { useRealtime } from '../../realtime/RealtimeProvider';
+import { cleanStatus, DataStateNotice, EmptyState, formatLocalTime, PageHeading, Panel, StatusPill } from '../../components/shared';
+
+export function AIPage({ connection }: { connection: ConnectionState }) {
+  const statusResource = useApiResource<AIStatus>('ai-status', 'ai/status', 'ai-status');
+  const logsResource = useApiResource<CursorPage<AILog>>('ai-logs', 'ai/logs?limit=50');
+  const { messages } = useRealtime();
+  const [olderLogs, setOlderLogs] = useState<AILog[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState<string | null>(null);
+  const [cameraFailed, setCameraFailed] = useState(false);
+  const logScroll = useRef<HTMLDivElement>(null);
+  const previousScroll = useRef({ height: 0, top: 0, firstId: '' });
+
+  useEffect(() => { if (logsResource.data) setNextCursor(logsResource.data.next_cursor); }, [logsResource.data]);
+  useEffect(() => {
+    if (connection === 'connected' && statusResource.data?.camera_status === 'available') setCameraFailed(false);
+  }, [connection, statusResource.data?.camera_status]);
+
+  const liveLogs = useMemo(() => messages.filter((message) => message.type === 'ai.log').map((message) => message.data as AILog), [messages]);
+  const rows = useMemo(() => {
+    const unique = new Map<string, AILog>();
+    for (const row of [...(logsResource.data?.items ?? []), ...olderLogs, ...liveLogs]) if (row?.log_id) unique.set(row.log_id, row);
+    return [...unique.values()].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts) || b.log_id.localeCompare(a.log_id));
+  }, [logsResource.data, olderLogs, liveLogs]);
+
+  useLayoutEffect(() => {
+    const node = logScroll.current;
+    if (!node) return;
+    const old = previousScroll.current;
+    const firstId = rows[0]?.log_id ?? '';
+    if (old.height && old.top > 4 && firstId !== old.firstId) node.scrollTop = old.top + Math.max(0, node.scrollHeight - old.height);
+    previousScroll.current = { height: node.scrollHeight, top: node.scrollTop, firstId };
+  }, [rows]);
+
+  const loadOlder = async () => {
+    if (!nextCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    setOlderError(null);
+    try {
+      const page = await getPage<AILog>('ai/logs', nextCursor);
+      setOlderLogs((current) => [...current, ...page.items]);
+      setNextCursor(page.next_cursor);
+    } catch (error) {
+      setOlderError(error instanceof Error ? error.message : 'Could not load older logs.');
+    } finally { setLoadingOlder(false); }
+  };
+
+  const status = statusResource.data;
+  const current = Boolean(status && isFreshTimestamp(status.updated_at, 5000) && connection === 'connected');
+  const apiState = resourceState(statusResource, connection);
+  const cameraAvailable = current && status?.camera_status === 'available' && !cameraFailed;
+  const modelAvailable = current && status?.model_status === 'available';
+  const driverStatus = current ? status?.driver_status ?? 'unknown' : 'unknown';
+  const confidence = current && status?.confidence != null ? `${(status.confidence * 100).toFixed(0)}%` : '—';
+  const cameraMessage = cameraFailed ? 'Camera preview could not be opened.'
+    : status?.camera_status !== 'available' ? cleanStatus(status?.camera_unavailable_reason || status?.camera_status || 'Camera unavailable')
+      : current ? 'Preview is live from the local camera.' : 'Camera status is stale; waiting for a current local update.';
+
+  return <section className="ai-page page-layout" aria-label="AI monitor">
+    <PageHeading eyebrow="DRIVER MONITORING" title="AI camera & status" subtitle="YOLO26n inference and driver state from the local Edge device."
+      action={<StatusPill label={current ? (modelAvailable ? 'Model available' : cleanStatus(status?.model_status)) : 'Status stale'} status={current ? (modelAvailable ? 'available' : status?.model_status ?? 'unknown') : 'stale'} />} />
+    <DataStateNotice state={apiState} error={statusResource.error?.message} compact onRetry={() => void statusResource.refresh()} />
+    <div className="ai-layout">
+      <div className="ai-camera-column">
+        <Panel title="Live camera" eyebrow="LOCAL PREVIEW" trailing={<span className="model-badge">{status?.model_name || 'YOLO26n'}{status?.model_version ? ` · ${status.model_version}` : ''}</span>} className="camera-panel">
+          <div className={`camera-view ${cameraAvailable ? 'has-camera' : ''}`}>
+            {cameraAvailable ? <img src="/api/camera/stream" alt="Live camera preview with detections from the matching inference frame" onError={() => setCameraFailed(true)} />
+              : <EmptyState title={cameraFailed ? 'Preview unavailable' : cleanStatus(status?.camera_status || 'Camera unavailable')} detail={cameraMessage} action={cameraFailed ? <Button variant="outlined" size="small" onClick={() => setCameraFailed(false)}>Retry preview</Button> : undefined} />}
+            {cameraAvailable && <div className="camera-live-tag"><span /> LIVE</div>}
+          </div>
+          <div className="ai-status-strip">
+            <div className="ai-driver-state"><small>DRIVER STATUS</small><strong className={driverStatus}>{cleanStatus(driverStatus)}</strong><span>{current && status?.source ? `Source · ${status.source}` : 'Current result unavailable'}</span></div>
+            <div className="ai-mini-metric"><small>CONFIDENCE</small><strong>{confidence}</strong><span>Detection confidence · not a safety probability</span></div>
+          </div>
+          <div className="ai-inference-row">
+            <div><small>INFERENCE FPS</small><strong>{current && status?.inference_fps != null ? status.inference_fps.toFixed(1) : '—'}</strong></div>
+            <div><small>LATENCY</small><strong>{current && status?.latency_ms != null ? `${status.latency_ms.toFixed(0)} ms` : '—'}</strong></div>
+            <div className="inference-caption">Model output is normalized by the Edge API. No detections are drawn by the UI.</div>
+          </div>
+        </Panel>
+      </div>
+      <Panel title="AI logs" eyebrow="LATEST FIRST" trailing={<span className="log-count">{rows.length} shown</span>} className="logs-panel">
+        <div className="logs-scroll" ref={logScroll} aria-label="AI log history">
+          {rows.length ? rows.map((row) => <LogRow key={row.log_id} row={row} />) : logsResource.loading
+            ? <DataStateNotice state="loading" compact />
+            : logsResource.error ? <DataStateNotice state={resourceState(logsResource, connection)} error={logsResource.error.message} compact onRetry={() => void logsResource.refresh()} />
+              : <EmptyState title="No AI logs" detail="State changes, warnings and errors will appear here." />}
+        </div>
+        <div className="logs-footer">
+          {olderError && <Typography className="log-pagination-error" role="alert">{olderError}</Typography>}
+          {logsResource.data?.next_cursor || nextCursor ? <Button variant="text" onClick={() => void loadOlder()} disabled={loadingOlder}>{loadingOlder ? 'Loading…' : olderError ? 'Retry older logs' : 'Load older logs'}</Button> : <Typography>End of log history</Typography>}
+          {connection !== 'connected' && <StatusPill label="Stale connection" status="stale" />}
+        </div>
+      </Panel>
+    </div>
+  </section>;
+}
+
+function LogRow({ row }: { row: AILog }) {
+  const level = row.level.toLowerCase();
+  const badge = level === 'error' || level === 'critical' ? 'ERROR' : level === 'warning' || level === 'warn' ? 'WARN' : 'INFO';
+  return <article className={`log-row ${badge.toLowerCase()}`}>
+    <div className="log-row-top"><time dateTime={row.ts}>{formatLocalTime(row.ts, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</time><span>{badge}</span></div>
+    <Typography>{row.message}</Typography>
+  </article>;
+}

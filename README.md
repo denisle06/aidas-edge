@@ -2,9 +2,9 @@
 
 Standalone, simulation-first AiDAS Edge runtime. BE-1 trip capture and telemetry
 remain available alongside the BE-2 camera, optional YOLO26n inference, event,
-and video pipeline. BE-3 Platform synchronization is implemented against the
-documented receiver contract; integration with a deployed receiver and the
-four-page UI remain separate work.
+and video pipeline. BE-3 Platform synchronization and the four-page MUI UI are
+implemented against the documented local contracts. A deployed receiver and
+S3-compatible endpoint are still required for two-machine/media acceptance.
 
 ## Stack
 

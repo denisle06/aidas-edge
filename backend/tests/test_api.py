@@ -46,9 +46,14 @@ async def test_rest_contracts_and_error_envelopes(monkeypatch, tmp_path):
             assert ai["detections"] == []
             logs = (await client.get("/api/ai/logs")).json()["items"]
             assert any("YOLO26n unavailable" in row["message"] for row in logs)
-            assert (await client.get("/api/sync/status")).json()["status"] == "not_configured"
+            sync = (await client.get("/api/sync/status")).json()
+            assert sync["status"] == "not_configured"
+            assert {"active_batch_id", "total_bytes", "acknowledged_bytes", "transferring_bytes", "upload_bps", "pending_count", "last_successful_sync_at", "next_scheduled_at", "platform_reachable"} <= sync.keys()
+            batches = (await client.get("/api/sync/batches")).json()
+            assert batches == {"items": [], "next_cursor": None}
             health = (await client.get("/api/system/health")).json()
             assert health["gps_status"] == "simulated"
+            assert {"network_status", "platform_reachable", "camera_status", "gps_status", "telemetry_source", "updated_at"} <= health.keys()
             assert health["ai_status"] == "unavailable"
             for metric in ("cpu_percent", "gpu_percent", "ram_percent", "disk_percent", "temperature_c"):
                 assert health[metric] is None or isinstance(health[metric], (int, float))
@@ -170,6 +175,10 @@ async def test_websocket_emits_versioned_snapshots(monkeypatch, tmp_path):
         assert {message["type"] for message in websocket.messages} >= {
             "dashboard.update", "ai.status", "trip.changed", "sync.update", "health.update",
         }
+        sync = next(message["data"] for message in websocket.messages if message["type"] == "sync.update")
+        health = next(message["data"] for message in websocket.messages if message["type"] == "health.update")
+        assert {"status", "total_bytes", "acknowledged_bytes", "transferring_bytes", "platform_reachable"} <= sync.keys()
+        assert {"network_status", "platform_reachable", "gps_status", "updated_at"} <= health.keys()
 
 
 @pytest.mark.anyio

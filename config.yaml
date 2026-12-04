@@ -13,6 +13,9 @@ sync:
   interval_seconds: 1800
   platform_base_url: null
   api_key_env: AIDAS_DEVICE_API_KEY
+  chunk_rows: 500
+  chunk_bytes: 1048576
+  poll_seconds: 5
 camera:
   source: 0
   width: 640

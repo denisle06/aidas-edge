@@ -15,6 +15,7 @@ from .services.camera import CameraManager
 from .services.events import EventProcessor
 from .services.inference import InferenceEngine, InferenceResult
 from .services.recorder import VideoRecorder
+from .services.sync import SyncManager
 from .services.telemetry.simulator import Route, SimulatorSource
 from .services.telemetry.source import parse_utc, utc_iso, validate_observation
 from .services.trips import TripManager
@@ -33,6 +34,7 @@ class Runtime:
         self.lock = RuntimeLock(settings.data_dir)
         self.database = Database(settings.data_dir / "edge.db", Path(__file__).parent / "storage" / "schema.sql")
         self.repository = Repository(self.database, settings.ai_log_max_rows)
+        self.sync = SyncManager(settings, self.repository)
         self.trips = TripManager(self.repository)
         self._sequence_lock = threading.Lock()
         self._messages_lock = threading.Lock()
@@ -78,6 +80,7 @@ class Runtime:
             raise
 
     async def run(self) -> None:
+        self.sync.start()
         self.camera.start()
         self.inference.initialize()
         self.inference.start(self.camera)
@@ -86,6 +89,7 @@ class Runtime:
 
     async def stop(self) -> None:
         try:
+            await self.sync.stop()
             trip = self.repository.current_trip()
             if trip and trip["status"] in {"active", "finalizing"}:
                 ended = datetime.now(timezone.utc)
@@ -189,7 +193,10 @@ class Runtime:
     def health_status(self) -> dict[str, Any]:
         from .services.health import health_snapshot
 
-        return health_snapshot(self.settings, self.camera.status(), self.inference.status(), self.recorder.status())
+        return health_snapshot(
+            self.settings, self.camera.status(), self.inference.status(), self.recorder.status(),
+            platform_reachable=self.sync.platform_reachable,
+        )
 
     def _store_ai_log(
         self,

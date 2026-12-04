@@ -1,0 +1,29 @@
+device_id: edge-001
+driver_id: D001
+data_dir: data/runtime
+telemetry:
+  mode: simulator
+  sample_interval_seconds: 1
+  stale_timeout_seconds: 3
+simulation:
+  route_file: backend/app/fixtures/routes/default.json
+  seed: 42
+  max_speed_kmh: 60
+sync:
+  interval_seconds: 1800
+  platform_base_url: null
+  api_key_env: AIDAS_DEVICE_API_KEY
+camera:
+  source: 0
+  width: 640
+  height: 480
+  fps: 30
+recording:
+  segment_seconds: 60
+  bitrate_bps: 2000000
+ai:
+  model_path: null
+  class_map: {}
+server:
+  host: 127.0.0.1
+  port: 8000

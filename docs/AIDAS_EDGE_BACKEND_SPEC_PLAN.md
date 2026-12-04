@@ -1,10 +1,10 @@
 # AiDAS Edge — Backend Specification & Implementation Plan
 
-**Version:** 0.2 (standalone, simulation-first Alpha)  
+**Version:** 0.4 (standalone, simulation-first Alpha)
 **Date:** 2026-12-04  
 **Companion:** `AIDAS_EDGE_UI_SPEC_PLAN.md`  
 **Implementation workspace:** `~/projects/aidas-edge` only. This specification is self-contained; all required behavior and wire contracts are defined below.  
-**Status:** Proposed implementation specification. No code or migration implemented by this document.
+**Status:** Task 1 BE-1 tests and x86 Docker verification passed. Jetson remains hardware-unverified. Camera inference, video recording, and Platform integration remain separate gated work.
 
 ## 1. Scope and constraints
 
@@ -357,6 +357,38 @@ Agent rules: inspect existing repo/branch/worktree and runtime before writing; u
 
 Sequencing: BE-1 before real UI integration; UI-1 can proceed against agreed contract fixtures. BE-2 and BE-3 complete before final BE-4/UI-3. BE-3 can pass the client contract tests locally; mark actual two-machine acceptance pending until the external receiver implements §8. No edits outside this project, no remote DB migration, no unauthorized production actions.
 
+### Task 1 — BE-1 verification and Docker foundation
+
+**Goal:** Prove the local trip/telemetry foundation with automated tests, then provide one-container x86 and Jetson-oriented builds with persistent local data.
+
+**Global constraints:** Stay in `~/projects/aidas-edge`; preserve existing data; do not install or change host drivers, CUDA, JetPack, or system-wide dependencies; do not fabricate AI output; use loopback-only host port publishing; do not claim Jetson validation without hardware.
+
+**Files and responsibilities:**
+- `backend/tests/`: disposable SQLite, runtime, API, WebSocket, and seeder behavior tests.
+- `backend/app/`: only the BE-1 defects exposed by those tests; SPA fallback for the built UI.
+- `Dockerfile.x86`, `Dockerfile.jetson`, `.dockerignore`, and `docker/requirements-*.txt`: separate multi-stage platform images and platform AI dependencies.
+- `scripts/{setup,start,stop,update,logs}.sh` plus a small shared helper: host detection, supported Jetson L4T check, image/container lifecycle.
+- `README.md`, this plan, and the UI/backend companion specs: commands, gates, and verified/deferred status.
+
+**Interfaces:** Runtime tests use `Database(path, schema_path)`, `Repository`, `TripManager`, `Runtime(settings)`, and the ASGI app lifespan. Docker images run `python -m app`, serve `/api/*`, `/ws/live`, and the Vite build from one container, and persist `/data` and `/models` through bind mounts.
+
+- [x] **Phase A — write tests first:** Added tests for SQLite initialization/persistence, single-instance locking, trip start/end and replay conflicts, interrupted recovery, simulator timing and timeout, GPS distance and acceleration, seeder idempotency, REST error/contracts, WebSocket snapshots, graceful shutdown, static serving, and architecture/L4T selection. Tests use temporary paths and test-owned fixtures.
+- [x] Ran focused failure diagnosis, fixed simulator event-loop shutdown behavior and lock release after a worker error, and reran the full backend suite: **14 passed** (`backend/.venv/bin/pytest backend/tests -q`). A bare Starlette `TestClient` and Python `asyncio.to_thread` hang in this host Python environment; REST tests use ASGI transport with explicit lifespan and WebSocket tests exercise the app handler directly. The Docker check covered actual HTTP and WebSocket transport.
+- [x] **Phase B — Docker foundation:** Added separate multi-stage x86 and Jetson images, CPU/NVIDIA platform AI dependencies, FFmpeg/OpenCV runtime libraries, same-container FastAPI static serving, health check, persistent bind mounts, loopback publishing, restart policy, and lifecycle scripts. `scripts/setup.sh` built the x86 image and the architecture/L4T selection test passed.
+- [x] **Phase C — consolidated verification:** All **14 backend tests passed**. The final `linux/amd64` image built and started healthy with `unless-stopped`, loopback-only publishing, simulator telemetry, REST, a real WebSocket connection, missing-camera/model status, and trip lifecycle. OpenCV/PyTorch/Ultralytics imports and the FFmpeg binary worked in the image. Two completed trips remained visible after container recreation against the same temporary SQLite mount. The temporary container and bind data were removed. No GPU or Jetson hardware was available for validation.
+- [x] Updated this plan, the UI spec's static-serving boundary, and README with observed results and Jetson limits; reviewed the final diff. Commit locally; do not push.
+
+**Platform image choices:** The x86 image installs CPU-only PyTorch 2.8.0/torchvision 0.23.0 and Ultralytics 8.4.220. The Jetson image uses `nvcr.io/nvidia/pytorch:25.06-py3-igpu`, whose PyTorch 2.8 line is listed for JetPack 6.2 in [NVIDIA's Jetson compatibility table](https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform-release-notes/pytorch-jetson-rel.html). Setup accepts L4T 36.4.3/36.4.4; the latter is identified with JetPack 6.2.1 by the [JetPack release notes](https://docs.nvidia.com/jetson/jetpack/release-notes/index.html). The Jetson image has not been built or run on Orin hardware.
+
+**Review focus:**
+- A concurrent trip start or replayed request must not create a second trip (`test_trip_start_end_and_request_replays_are_idempotent`).
+- Process restart must preserve persisted duration while marking an open trip interrupted (`test_active_trip_recovers_as_interrupted_without_losing_duration`).
+- Simulator gaps and stale samples must not create fictitious distance, acceleration, or valid-zero speed (`test_sample_distance_and_acceleration_use_haversine_and_speed_delta`).
+- Seeder reruns must neither duplicate nor overwrite historical rows (`test_history_seeder_is_deterministic_and_idempotent`).
+- Docker/Jetson setup must reject unsupported host releases (`test_docker_architecture_and_jetson_l4t_selection`) and keep host publication loopback-only (container lifecycle verification).
+
+**Rulings:** Use the existing checkout on `main` because the task explicitly forbids additional worktrees. Use disposable `tmp` bind directories for container verification; never point scripts at the repository's existing runtime data by default.
+
 ## 11. Acceptance tests / release gates
 
 | Scenario | Expected result |
@@ -382,12 +414,14 @@ Sequencing: BE-1 before real UI integration; UI-1 can proceed against agreed con
 | Browser closed / local API disconnected | Background worker persists; no UI-driven AI/GPS/recording/upload lifecycle |
 | Full integration | Dashboard, AI, Trips, Sync all use actual local backend; no fake health/metrics by default |
 | Receiver contract compatibility | Fixture accepts §8 contract, rejects unauthorized/conflicting data, preserves sources, exact ACK IDs; actual receiver tested separately |
+| Docker x86 foundation | Multi-stage frontend build, health check, simulator startup, loopback-published API, REST/WebSocket, data retained after container recreation |
+| Jetson selection | Architecture and L4T detected; unsupported/missing L4T fails clearly; no host driver, CUDA, JetPack, or system package changes |
 
 Performance gate: record actual capture/inference/preview FPS, latency distribution, CPU/GPU/RAM/temp, disk write and network throughput, dropped frames, DB growth, backlog drain time. Run representative continuous session (proposed minimum 60 min, including offline interval and reconnect); confirm bounded memory and no unexpected data loss. Specific FPS/latency target and device test duration need owner approval after benchmark. Accelerated scheduler interval permitted in tests only; verify production default 1800 seconds. Road use is not a test requirement; use parked/synthetic/consented test footage.
 
 ## 12. Definition of done and open decisions
 
-Definition of done: source and companion contract aligned; actual build/tests and relevant integration run; data retention/security states verified; README and sample config complete; test artifacts cleaned or intentionally retained/documented; clean intended git diff. Report actual commit/status, failed tests and deferred work. Do not mark production/Jetson ready based on laptop tests. No implementation was executed while writing this spec.
+Definition of done: source and companion contract aligned; actual build/tests and relevant integration run; data retention/security states verified; README and sample config complete; test artifacts cleaned or intentionally retained/documented; clean intended git diff. Report actual commit/status, failed tests and deferred work. Do not mark production/Jetson ready based on laptop tests.
 
 Open decisions (block only relevant features):
 1. Final model weights, DMS class map, temporal thresholds, validation dataset and acceptable performance. YOLO26n training not part of this backend plan unless separately authorized.

@@ -1,10 +1,9 @@
 # AiDAS Edge — UI Specification & Implementation Plan
 
-**Version:** 0.1 (Alpha design baseline)  
+**Version:** 0.2 (Alpha design baseline)
 **Date:** 2026-12-04  
 **Companion:** `AIDAS_EDGE_BACKEND_SPEC_PLAN.md`  
-**Reference:** AiDASys `fix/dms-demo` @ `a1b356f` (Hermes source audit; not a runtime verification).  
-**Status:** Design approved in principle; implementation not started. Unresolved parameters are listed in §9.
+**Status:** Design approved in principle; Task 1 verifies the static-serving boundary. The four UI pages remain unimplemented. Unresolved parameters are listed in §9.
 
 ## 1. Product scope and fixed decisions
 
@@ -21,9 +20,9 @@ AiDAS Edge is an in-vehicle application for a small physical landscape screen. A
 
 ## 2. Design system
 
-### 2.1 Source-derived style
+### 2.1 Alpha visual direction
 
-Hermes audited original Vue/Vuetify source: `frontend/src/App.vue` uses grey-lighten-4; `frontend/src/components/NavBar.vue` (reported basename/path may differ in checkout) specifies a dark red toolbar `#A02121` and Vuetify indigo drawer; `plugins/webfontloader.js` loads Roboto; Vuetify configuration has no explicit custom global theme. Original cards largely use Vuetify defaults. No current screenshot was verified. The permanent sidebar and reduced information density are adaptations, not exact reproductions of the original toolbar/drawer.
+The Alpha style uses a light grey background, dark red toolbar `#A02121`, and indigo sidebar. No current screenshot or exact source reproduction has been verified. The permanent sidebar and reduced information density are design adaptations.
 
 ### 2.2 Alpha design tokens (proposed)
 
@@ -148,6 +147,8 @@ Components: `OverallSyncCard`, `UploadQueuePanel`, `UploadBatchItem`, `SystemHea
 ## 4. Frontend architecture
 
 React + TypeScript + Vite; Material UI (MUI) and Material Icons to resemble original Vuetify design; React Router; React Leaflet for route; TanStack Query for REST and mutations; native WebSocket, `img` for MJPEG, HTML5 video. No Redux, Tailwind, Next.js/SSR or chart library required. Exact dependency versions are chosen and locked after compatibility verification. Build static assets served by FastAPI in release, with same-origin API/WebSocket. Dev proxy permitted. No external CDN/font dependency.
+
+Release boundary: the multi-stage Docker build compiles `frontend/` into `frontend/dist`; FastAPI serves `/` and client-side page paths from `index.html`, serves built assets from that directory, and keeps `/api/*` on the API routes. Unknown API paths and missing asset files return 404. WebSocket updates remain at `/ws/live`. The initial checked-in React source is only a rendering shell; the Dashboard, AI, Trips, and Sync page implementations are still future UI work.
 
 ```
 frontend/

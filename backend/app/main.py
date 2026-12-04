@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+from mimetypes import guess_type
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, Field
+
+from .config import load_settings
+from .runtime import Runtime
+from .services.telemetry.source import parse_utc, utc_iso
+from .storage.repository import ConflictError
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+settings = load_settings()
+FRONTEND_DIST = settings.project_root / "frontend" / "dist"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    runtime = Runtime(settings)
+    runtime.start()
+    app.state.runtime = runtime
+    await runtime.run()
+    try:
+        yield
+    finally:
+        await runtime.stop()
+
+
+app = FastAPI(title="AiDAS Edge API", version="0.1.0", lifespan=lifespan)
+
+
+class StartTripRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    driver_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class EndTripRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=128)
+    trip_uuid: str = Field(min_length=1, max_length=64)
+
+
+def _runtime(request: Request) -> Runtime:
+    return request.app.state.runtime
+
+
+def _error_code(status_code: int) -> str:
+    return {400: "bad_request", 404: "not_found", 409: "conflict", 410: "gone", 422: "validation_error", 503: "unavailable"}.get(status_code, "request_error")
+
+
+@app.exception_handler(HTTPException)
+async def http_error_handler(request: Request, error: HTTPException):
+    detail = error.detail if isinstance(error.detail, str) else "Request failed"
+    return JSONResponse(status_code=error.status_code, content={"error": {"code": _error_code(error.status_code), "message": detail}})
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, error: RequestValidationError):
+    return JSONResponse(status_code=422, content={"error": {"code": "validation_error", "message": "Request validation failed", "details": jsonable_encoder(error.errors())}})
+
+
+@app.exception_handler(ValueError)
+async def value_error_handler(request: Request, error: ValueError):
+    return JSONResponse(status_code=400, content={"error": {"code": "bad_request", "message": str(error)}})
+
+
+def dashboard_snapshot(runtime: Runtime) -> dict[str, Any]:
+    trip = runtime.repository.current_trip()
+    now = datetime.now(timezone.utc)
+    speed = None
+    if trip and trip["status"] == "active":
+        sample = runtime.repository.latest_sample(trip["trip_uuid"])
+        if sample and sample["speed_kmh"] is not None:
+            age = (now - parse_utc(sample["ts"])).total_seconds()
+            if 0 <= age <= settings.stale_timeout_seconds:
+                speed = sample["speed_kmh"]
+    return {
+        "trip_uuid": trip["trip_uuid"] if trip else None,
+        "trip_status": trip["status"] if trip else "idle",
+        "driver_id": trip["driver_id"] if trip else settings.driver_id,
+        "speed_kmh": speed,
+        "duration_seconds": trip["duration_seconds"] if trip else 0,
+        "distance_km": trip["distance_km"] if trip else 0,
+        "driver_status": "unknown",
+        "source": trip["source"] if trip else settings.telemetry_mode,
+        "updated_at": utc_iso(now),
+    }
+
+
+def ai_snapshot(runtime: Runtime) -> dict[str, Any]:
+    model_status = (
+        "not_configured" if settings.model_path is None
+        else "missing" if not settings.model_path.is_file()
+        else "inference_unavailable"
+    )
+    return {
+        "model_name": "YOLO26n",
+        "model_version": None,
+        "model_status": model_status,
+        "unavailable_reason": "model_weights_not_configured" if model_status == "not_configured" else "model_weights_missing" if model_status == "missing" else "inference_not_implemented",
+        "driver_status": "unknown",
+        "confidence": None,
+        "inference_fps": None,
+        "latency_ms": None,
+        "camera_status": "unavailable",
+        "camera_unavailable_reason": "camera_capture_not_implemented",
+        "updated_at": utc_iso(datetime.now(timezone.utc)),
+        "source": "edge-dms",
+        "status": "unavailable",
+    }
+
+
+def health_snapshot(runtime: Runtime) -> dict[str, Any]:
+    try:
+        usage = shutil.disk_usage(settings.data_dir)
+        disk_percent = usage.used / usage.total * 100
+    except OSError:
+        disk_percent = None
+    return {
+        "cpu_percent": None,
+        "gpu_percent": None,
+        "ram_percent": None,
+        "disk_percent": disk_percent,
+        "temperature_c": None,
+        "network_status": "unknown",
+        "platform_reachable": False,
+        "camera_status": "unavailable",
+        "gps_status": "simulated" if settings.telemetry_mode == "simulator" else "unavailable",
+        "telemetry_source": settings.telemetry_mode,
+        "updated_at": utc_iso(datetime.now(timezone.utc)),
+    }
+
+
+def sync_snapshot(runtime: Runtime) -> dict[str, Any]:
+    pending_count, _pending_media_bytes = runtime.repository.sync_counts()
+    metadata = runtime.repository.sync_metadata()
+    state = metadata["state"]
+    return {
+        "status": "not_configured" if not settings.platform_base_url else "unavailable",
+        "active_batch_id": None,
+        "total_bytes": 0,
+        "acknowledged_bytes": 0,
+        "transferring_bytes": 0,
+        "upload_bps": None,
+        "pending_count": pending_count,
+        "last_successful_sync_at": state["last_successful_sync_at"],
+        "next_scheduled_at": state["next_scheduled_at"],
+        "platform_reachable": False,
+        "last_error": None if not settings.platform_base_url else "Platform sync worker is unavailable",
+    }
+
+
+@app.get("/api/dashboard")
+async def get_dashboard(request: Request):
+    return dashboard_snapshot(_runtime(request))
+
+
+@app.get("/api/ai/status")
+async def get_ai_status(request: Request):
+    return ai_snapshot(_runtime(request))
+
+
+@app.get("/api/ai/logs")
+async def get_ai_logs(request: Request, limit: int = Query(default=50, ge=1, le=200), cursor: str | None = None):
+    return _runtime(request).repository.list_ai_logs(limit, cursor)
+
+
+@app.get("/api/camera/stream")
+async def get_camera_stream():
+    raise HTTPException(status_code=503, detail="Camera capture is unavailable")
+
+
+@app.post("/api/trips/start")
+async def start_trip(body: StartTripRequest, request: Request):
+    runtime = _runtime(request)
+    if settings.telemetry_mode != "simulator":
+        raise HTTPException(status_code=503, detail=f"Telemetry source {settings.telemetry_mode!r} is not available")
+    try:
+        return runtime.trips.start(body.request_id, body.driver_id or settings.driver_id, settings.device_id, settings.telemetry_mode)
+    except ConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.post("/api/trips/end")
+async def end_trip(body: EndTripRequest, request: Request):
+    try:
+        return _runtime(request).trips.end(body.request_id, body.trip_uuid)
+    except ConflictError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@app.get("/api/trips/current")
+async def get_current_trip(request: Request):
+    return _runtime(request).repository.current_trip()
+
+
+@app.get("/api/trips")
+async def get_trips(request: Request, limit: int = Query(default=50, ge=1, le=200), cursor: str | None = None):
+    return _runtime(request).repository.list_trips(limit, cursor)
+
+
+@app.get("/api/trips/{trip_uuid}/route")
+async def get_trip_route(trip_uuid: str, request: Request):
+    result = _runtime(request).repository.list_route(trip_uuid)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    return result
+
+
+@app.get("/api/trips/{trip_uuid}/events")
+async def get_trip_events(trip_uuid: str, request: Request, limit: int = Query(default=50, ge=1, le=200), cursor: str | None = None):
+    result = _runtime(request).repository.list_events(trip_uuid, limit, cursor)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    return result
+
+
+@app.get("/api/trips/{trip_uuid}/videos")
+async def get_trip_videos(trip_uuid: str, request: Request):
+    result = _runtime(request).repository.list_videos(trip_uuid)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    return result
+
+
+@app.get("/api/trips/{trip_uuid}")
+async def get_trip(trip_uuid: str, request: Request):
+    result = _runtime(request).repository.get_trip(trip_uuid)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Trip not found")
+    return result
+
+
+@app.get("/api/videos/{segment_id}")
+async def get_video(segment_id: str, request: Request):
+    runtime = _runtime(request)
+    segment = runtime.repository.get_video(segment_id)
+    if segment is None:
+        raise HTTPException(status_code=404, detail="Video segment not found")
+    if segment["local_deleted_at"]:
+        raise HTTPException(status_code=410, detail="Video segment has expired")
+    video_path = Path(segment["file_path"]).resolve()
+    videos_root = (settings.data_dir / "videos").resolve()
+    if not video_path.is_relative_to(videos_root) or not video_path.is_file() or segment["recording_state"] != "finalized":
+        raise HTTPException(status_code=410, detail="Video segment is unavailable")
+    return FileResponse(video_path, media_type=segment["mime_type"], filename=None, content_disposition_type="inline")
+
+
+@app.get("/api/sync/status")
+async def get_sync_status(request: Request):
+    return sync_snapshot(_runtime(request))
+
+
+@app.get("/api/sync/batches")
+async def get_sync_batches(request: Request, limit: int = Query(default=50, ge=1, le=200), cursor: str | None = None):
+    return _runtime(request).repository.list_batches(limit, cursor)
+
+
+@app.get("/api/system/health")
+async def get_system_health(request: Request):
+    return health_snapshot(_runtime(request))
+
+
+@app.get("/{path:path}")
+async def get_frontend(path: str):
+    index = FRONTEND_DIST / "index.html"
+    if path == "api" or path.startswith("api/") or not index.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    root = FRONTEND_DIST.resolve()
+    asset = (root / path).resolve()
+    if path and asset.is_relative_to(root) and asset.is_file():
+        return Response(asset.read_bytes(), media_type=guess_type(asset.name)[0] or "application/octet-stream")
+    if Path(path).suffix:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(index.read_bytes(), media_type="text/html")
+
+
+@app.websocket("/ws/live")
+async def live_updates(websocket: WebSocket):
+    await websocket.accept()
+    runtime: Runtime = websocket.app.state.runtime
+    last_health_sent = 0.0
+    try:
+        while True:
+            snapshots = [
+                ("dashboard.update", dashboard_snapshot(runtime)),
+                ("ai.status", ai_snapshot(runtime)),
+                ("trip.changed", runtime.repository.current_trip()),
+            ]
+            now = asyncio.get_running_loop().time()
+            if now - last_health_sent >= 1:
+                snapshots.extend((("sync.update", sync_snapshot(runtime)), ("health.update", health_snapshot(runtime))))
+                last_health_sent = now
+            for message_type, data in snapshots:
+                await asyncio.wait_for(websocket.send_json({
+                    "type": message_type, "boot_id": runtime.boot_id, "seq": runtime.next_sequence(),
+                    "ts": utc_iso(datetime.now(timezone.utc)), "data": data,
+                }), timeout=2)
+            await asyncio.sleep(0.5)
+    except (WebSocketDisconnect, asyncio.TimeoutError):
+        logger.debug("Live WebSocket closed")

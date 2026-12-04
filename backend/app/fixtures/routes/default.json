@@ -1,0 +1,11 @@
+{
+  "route_id": "synthetic-loop-v1",
+  "label": "Synthetic loop (not a verified road route)",
+  "waypoints": [
+    {"lat": 21.0000, "lon": 105.8000},
+    {"lat": 21.0000, "lon": 105.8050},
+    {"lat": 21.0050, "lon": 105.8050},
+    {"lat": 21.0050, "lon": 105.8000},
+    {"lat": 21.0000, "lon": 105.8000}
+  ]
+}

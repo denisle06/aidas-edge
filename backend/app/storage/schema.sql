@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS events (
     lon REAL,
     model_name TEXT,
     model_version TEXT,
+    class_name TEXT,
     source TEXT NOT NULL,
     truncated INTEGER NOT NULL DEFAULT 0,
     acked_at TEXT
@@ -73,6 +74,7 @@ CREATE TABLE IF NOT EXISTS video_segments (
     local_deleted_at TEXT
 );
 CREATE INDEX IF NOT EXISTS videos_trip_time_idx ON video_segments(trip_uuid, start_time, segment_id);
+CREATE INDEX IF NOT EXISTS videos_recording_state_idx ON video_segments(recording_state, start_time);
 
 CREATE TABLE IF NOT EXISTS ai_logs (
     log_id TEXT PRIMARY KEY,

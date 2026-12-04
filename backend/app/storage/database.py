@@ -16,6 +16,13 @@ class Database:
         with self.connection() as connection:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript(self.schema_path.read_text())
+            event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(events)")}
+            if "class_name" not in event_columns:
+                connection.execute("ALTER TABLE events ADD COLUMN class_name TEXT")
+            connection.execute(
+                "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+            )
+            connection.commit()
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=5)

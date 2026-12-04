@@ -42,15 +42,23 @@ def decode_cursor(cursor: str | None, field_count: int) -> tuple[str, ...] | Non
 
 
 class Repository:
-    def __init__(self, database: Database):
+    def __init__(self, database: Database, ai_log_max_rows: int = 5_000):
         self.database = database
+        self.ai_log_max_rows = max(1, int(ai_log_max_rows))
 
     def recover_active_trips(self) -> None:
         with self.database.transaction() as connection:
             connection.execute(
-                "UPDATE trips SET status='interrupted', revision=revision+1, updated_at=? WHERE status='active'",
+                "UPDATE trips SET status='interrupted', revision=revision+1, updated_at=? WHERE status IN ('active','finalizing')",
                 (now_iso(),),
             )
+
+    def open_video_segments(self) -> list[dict[str, Any]]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM video_segments WHERE recording_state IN ('recording','open')"
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def current_trip(self) -> dict[str, Any] | None:
         with self.database.connection() as connection:
@@ -102,6 +110,62 @@ class Repository:
             )
             row = connection.execute("SELECT * FROM trips WHERE trip_uuid=?", (trip_uuid,)).fetchone()
             return self._summary(row, connection)
+
+    def begin_trip_finalization(
+        self, request_id: str, trip_uuid: str, duration_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        with self.database.transaction() as connection:
+            replay = connection.execute("SELECT * FROM trips WHERE end_request_id=?", (request_id,)).fetchone()
+            if replay:
+                if replay["trip_uuid"] != trip_uuid:
+                    raise ConflictError("End request ID was already used for another trip")
+                if replay["status"] == "interrupted":
+                    connection.execute(
+                        "UPDATE trips SET status='finalizing',revision=revision+1,updated_at=? WHERE trip_uuid=?",
+                        (now_iso(), trip_uuid),
+                    )
+                    replay = connection.execute("SELECT * FROM trips WHERE trip_uuid=?", (trip_uuid,)).fetchone()
+                return self._summary(replay, connection)
+            current = connection.execute(
+                "SELECT * FROM trips WHERE status IN ('active','finalizing','interrupted') LIMIT 1"
+            ).fetchone()
+            if current is None or current["trip_uuid"] != trip_uuid:
+                raise ConflictError("The requested trip is not the current open trip")
+            if current["status"] == "finalizing":
+                raise ConflictError("The requested trip is already finalizing")
+            duration = current["duration_seconds"]
+            if duration_seconds is not None:
+                duration = max(duration, max(0.0, duration_seconds))
+            ended = now_iso()
+            connection.execute(
+                """UPDATE trips SET status='finalizing',end_time=?,duration_seconds=?,revision=revision+1,
+                   updated_at=?,end_request_id=? WHERE trip_uuid=?""",
+                (ended, duration, ended, request_id, trip_uuid),
+            )
+            row = connection.execute("SELECT * FROM trips WHERE trip_uuid=?", (trip_uuid,)).fetchone()
+            return self._summary(row, connection)
+
+    def complete_trip_finalization(self, trip_uuid: str) -> dict[str, Any]:
+        with self.database.transaction() as connection:
+            row = connection.execute("SELECT * FROM trips WHERE trip_uuid=?", (trip_uuid,)).fetchone()
+            if row is None:
+                raise ConflictError("Trip not found")
+            if row["status"] == "finalizing":
+                connection.execute(
+                    """UPDATE trips SET status='completed',revision=revision+1,updated_at=?
+                       WHERE trip_uuid=? AND status='finalizing'""",
+                    (now_iso(), trip_uuid),
+                )
+                row = connection.execute("SELECT * FROM trips WHERE trip_uuid=?", (trip_uuid,)).fetchone()
+            return self._summary(row, connection)
+
+    def interrupt_trip(self, trip_uuid: str, duration_seconds: float, interrupted_at: str | None = None) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """UPDATE trips SET status='interrupted',end_time=?,duration_seconds=MAX(duration_seconds,?),
+                   revision=revision+1,updated_at=? WHERE trip_uuid=? AND status IN ('active','finalizing')""",
+                (interrupted_at or now_iso(), max(0.0, duration_seconds), interrupted_at or now_iso(), trip_uuid),
+            )
 
     def record_sample(
         self,
@@ -293,9 +357,90 @@ class Repository:
             row = connection.execute("SELECT * FROM video_segments WHERE segment_id=?", (segment_id,)).fetchone()
         return dict(row) if row else None
 
+    def create_video_segment(
+        self,
+        segment_id: str,
+        trip_uuid: str,
+        start_time: str,
+        file_path: str,
+        source: str,
+    ) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO video_segments
+                   (segment_id,trip_uuid,start_time,file_path,source,recording_state)
+                   VALUES(?,?,?,?,?,'recording')""",
+                (segment_id, trip_uuid, start_time, file_path, source),
+            )
+
+    def finalize_video_segment(
+        self,
+        segment_id: str,
+        end_time: str,
+        file_path: str,
+        size_bytes: int,
+        sha256: str,
+    ) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """UPDATE video_segments SET end_time=?,file_path=?,size_bytes=?,sha256=?,
+                   mime_type='video/mp4',recording_state='finalized' WHERE segment_id=?""",
+                (end_time, file_path, size_bytes, sha256, segment_id),
+            )
+
+    def fail_video_segment(self, segment_id: str, end_time: str, file_path: str, size_bytes: int) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """UPDATE video_segments SET end_time=?,file_path=?,size_bytes=?,recording_state='corrupt'
+                   WHERE segment_id=?""",
+                (end_time, file_path, size_bytes, segment_id),
+            )
+
+    def mark_video_segment_corrupt(self, segment_id: str, end_time: str, file_path: str, size_bytes: int) -> None:
+        self.fail_video_segment(segment_id, end_time, file_path, size_bytes)
+
+    def insert_event(self, event: dict[str, Any]) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO events
+                   (event_id,trip_uuid,ts,end_time,param,subparam,detail,severity,duration_seconds,
+                    confidence,lat,lon,model_name,model_version,class_name,source,truncated)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    event["event_id"], event["trip_uuid"], event["ts"], event.get("end_time"),
+                    event["param"], event["subparam"], event.get("detail"), event["severity"],
+                    event["duration_seconds"], event.get("confidence"), event.get("lat"), event.get("lon"),
+                    event.get("model_name"), event.get("model_version"), event.get("class_name"),
+                    event["source"], int(bool(event.get("truncated", False))),
+                ),
+            )
+
+    def insert_ai_log(
+        self,
+        log_id: str,
+        ts: str,
+        level: str,
+        message: str,
+        trip_uuid: str | None = None,
+        event_id: str | None = None,
+        source: str = "edge-dms",
+    ) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                """INSERT OR IGNORE INTO ai_logs(log_id,ts,level,message,trip_uuid,event_id,source)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (log_id, ts, level, message, trip_uuid, event_id, source),
+            )
+            connection.execute(
+                """DELETE FROM ai_logs WHERE log_id IN (
+                     SELECT log_id FROM ai_logs ORDER BY ts DESC,log_id DESC LIMIT -1 OFFSET ?
+                   )""",
+                (self.ai_log_max_rows,),
+            )
+
     def list_ai_logs(self, limit: int, cursor: str | None) -> dict[str, Any]:
         decoded = decode_cursor(cursor, 2)
-        sql = "SELECT log_id,ts,level,message,event_id FROM ai_logs"
+        sql = "SELECT log_id,ts,level,message,trip_uuid,event_id,source FROM ai_logs"
         params: list[Any] = []
         if decoded:
             sql += " WHERE ts < ? OR (ts=? AND log_id < ?)"

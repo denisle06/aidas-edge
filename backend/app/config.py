@@ -31,9 +31,20 @@ class Settings:
     camera_height: int
     camera_fps: int
     model_path: Path | None
-    model_class_map: dict[str, str]
+    model_class_map: dict[str, Any]
     server_host: str
     server_port: int
+    camera_reconnect_seconds: float = 1.0
+    camera_loop_file: bool = False
+    camera_preview_fps: float = 10.0
+    camera_recording_queue_size: int = 8
+    recording_segment_seconds: int = 60
+    recording_bitrate_bps: int = 2_000_000
+    recording_disk_reserve_bytes: int = 0
+    ai_device: str = "auto"
+    ai_stale_timeout_seconds: float = 2.0
+    ai_model_version: str | None = None
+    ai_log_max_rows: int = 5_000
 
 
 def _resolve_path(value: str | Path, root: Path) -> Path:
@@ -52,6 +63,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     simulation = raw.get("simulation", {})
     sync = raw.get("sync", {})
     camera = raw.get("camera", {})
+    recording = raw.get("recording", {})
     ai = raw.get("ai", {})
     server = raw.get("server", {})
 
@@ -70,6 +82,45 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
 
     data_dir = _resolve_path(os.getenv("AIDAS_DATA_DIR", raw.get("data_dir", "data/runtime")), root)
     model_value = os.getenv("AIDAS_MODEL_PATH", ai.get("model_path"))
+    source_value: Any = os.getenv("AIDAS_CAMERA_SOURCE", camera.get("source", 0))
+    if isinstance(source_value, str) and source_value.isdecimal():
+        source_value = int(source_value)
+    elif isinstance(source_value, str) and not Path(source_value).is_absolute():
+        source_value = str(_resolve_path(source_value, root))
+    device = os.getenv("AIDAS_AI_DEVICE", ai.get("device", "auto"))
+    preview_fps = float(os.getenv("AIDAS_CAMERA_PREVIEW_FPS", camera.get("preview_fps", 10)))
+    camera_reconnect = float(os.getenv("AIDAS_CAMERA_RECONNECT_SECONDS", camera.get("reconnect_seconds", 1)))
+    recording_segment = int(os.getenv("AIDAS_RECORDING_SEGMENT_SECONDS", recording.get("segment_seconds", 60)))
+    recording_bitrate = int(os.getenv("AIDAS_RECORDING_BITRATE_BPS", recording.get("bitrate_bps", 2_000_000)))
+    recording_reserve = int(os.getenv("AIDAS_DISK_RESERVE_BYTES", recording.get("disk_reserve_bytes", 0)))
+    camera_queue_size = int(os.getenv("AIDAS_CAMERA_RECORDING_QUEUE_SIZE", camera.get("recording_queue_size", 8)))
+    ai_stale_timeout = float(os.getenv("AIDAS_AI_STALE_TIMEOUT_SECONDS", ai.get("stale_timeout_seconds", 2)))
+    ai_log_max_rows = int(ai.get("log_max_rows", 5_000))
+    camera_width = int(camera.get("width", 640))
+    camera_height = int(camera.get("height", 480))
+    camera_fps = int(camera.get("fps", 30))
+    class_map = ai.get("class_map", {})
+    if not isinstance(class_map, dict):
+        raise ValueError("ai.class_map must be an object")
+    if isinstance(source_value, bool) or not isinstance(source_value, (int, str)):
+        raise ValueError("camera.source must be a device index or path")
+    loop_value = os.getenv("AIDAS_CAMERA_LOOP_FILE", str(camera.get("loop_file", False)))
+    if loop_value.lower() not in {"true", "false", "1", "0"}:
+        raise ValueError("AIDAS_CAMERA_LOOP_FILE must be true or false")
+    if (
+        device not in {"auto", "cpu", "cuda"}
+        or not all(math.isfinite(value) and value > 0 for value in (preview_fps, camera_reconnect, ai_stale_timeout))
+        or preview_fps > 15
+        or recording_segment < 1
+        or recording_bitrate < 1
+        or recording_reserve < 0
+        or camera_queue_size < 1
+        or ai_log_max_rows < 1
+        or camera_width < 1
+        or camera_height < 1
+        or not 1 <= camera_fps <= 120
+    ):
+        raise ValueError("Invalid camera, recording, or AI configuration")
     server_host = os.getenv("AIDAS_HOST", server.get("host", "127.0.0.1"))
     try:
         loopback = ipaddress.ip_address(server_host).is_loopback
@@ -91,12 +142,23 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         max_speed_kmh=max_speed,
         platform_base_url=os.getenv("AIDAS_PLATFORM_BASE_URL", sync.get("platform_base_url")) or None,
         api_key_env=sync.get("api_key_env", "AIDAS_DEVICE_API_KEY"),
-        camera_source=camera.get("source", 0),
-        camera_width=int(camera.get("width", 640)),
-        camera_height=int(camera.get("height", 480)),
-        camera_fps=int(camera.get("fps", 30)),
+        camera_source=source_value,
+        camera_width=camera_width,
+        camera_height=camera_height,
+        camera_fps=camera_fps,
         model_path=_resolve_path(model_value, root) if model_value else None,
-        model_class_map=dict(ai.get("class_map", {})),
+        model_class_map=class_map,
         server_host=server_host,
         server_port=port,
+        camera_reconnect_seconds=camera_reconnect,
+        camera_loop_file=loop_value.lower() in {"true", "1"},
+        camera_preview_fps=preview_fps,
+        camera_recording_queue_size=camera_queue_size,
+        recording_segment_seconds=recording_segment,
+        recording_bitrate_bps=recording_bitrate,
+        recording_disk_reserve_bytes=recording_reserve,
+        ai_device=device,
+        ai_stale_timeout_seconds=ai_stale_timeout,
+        ai_model_version=ai.get("model_version"),
+        ai_log_max_rows=ai_log_max_rows,
     )

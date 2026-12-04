@@ -4,7 +4,7 @@
 **Date:** 2026-12-04  
 **Companion:** `AIDAS_EDGE_UI_SPEC_PLAN.md`  
 **Implementation workspace:** `~/projects/aidas-edge` only. This specification is self-contained; all required behavior and wire contracts are defined below.  
-**Status:** Task 1 BE-1 tests and x86 Docker verification passed. Jetson remains hardware-unverified. Camera inference, video recording, and Platform integration remain separate gated work.
+**Status:** BE-1 and BE-2 implementation and x86 Docker verification passed. Actual YOLO26n accuracy, physical camera performance, and Jetson operation remain hardware/model-unverified. Platform integration remains separate work.
 
 ## 1. Scope and constraints
 
@@ -197,6 +197,8 @@ Same-origin `/api` and `/ws/live`. JSON `null` means unavailable; UTC ISO 8601 `
 | GET | `/api/system/health` | `cpu_percent`, `gpu_percent`, `ram_percent`, `disk_percent`, `temperature_c`, `network_status`, `platform_reachable`, `camera_status`, `gps_status`, `telemetry_source`, `updated_at` (nullable unsupported values; `gps_status=simulated` in simulator mode, not physical fix) |
 | WS | `/ws/live` | one app-wide connection, envelope below |
 
+BE-2 contract details: `/api/ai/status` includes inference availability/reason, model/device/warmup, fresh timestamped detections and frame sequence, driver state/confidence, camera status/source/capture FPS/drop count, inference FPS and latency. Old detections are omitted when stale. `/api/camera/stream` returns bounded MJPEG and overlays only detections for the exact preview frame; a newer frame is sent without an overlay. `/api/trips/{id}/videos` returns segment metadata and playback URLs; `/api/videos/{id}` serves finalized MP4 with HTTP Range support. Unavailable camera returns 503. The shared WebSocket additionally publishes `ai.event`, `ai.log`, and `driver.alert` (`action=update|clear`) messages. Health includes AI and recording status; unsupported measurements remain `null`.
+
 No public API for arbitrary file paths, raw SQL, executing commands, model edits or manual upload actions. Bind local UI/API to loopback by default; explicit private network bind only if authorized and with authentication/Origin restrictions. Platform receives separate authenticated requests from Edge worker, not from UI.
 
 ### 7.2 Live envelope
@@ -388,6 +390,29 @@ Sequencing: BE-1 before real UI integration; UI-1 can proceed against agreed con
 - Docker/Jetson setup must reject unsupported host releases (`test_docker_architecture_and_jetson_l4t_selection`) and keep host publication loopback-only (container lifecycle verification).
 
 **Rulings:** Use the existing checkout on `main` because the task explicitly forbids additional worktrees. Use disposable `tmp` bind directories for container verification; never point scripts at the repository's existing runtime data by default.
+
+### Task 2 — BE-2 camera, AI and video pipeline
+
+**Goal:** Add camera capture, optional YOLO26n inference, timestamp-based event processing, trip-scoped FFmpeg recording, live preview/playback and real health metrics without changing the BE-1 contracts.
+
+**Status:** Implemented and verified on x86 Docker with an explicitly named generated replay video. No trained weights, physical camera, or Jetson device was supplied; the shipped class map remains empty and no production detections/events are asserted.
+
+**Implementation sequence and test-first gates:**
+
+1. Add tests for OpenCV capture ownership/reconnect, latest-frame behavior, missing OpenCV/model handling, inference output parsing, temporal thresholds/staleness/cooldown, event/log persistence and schema upgrade from BE-1 version 1. Keep detector doubles inside tests and assert no fixture detections are exposed by the default runtime.
+2. Implement a single `CameraManager` capture worker with latest-frame slots and a bounded recording queue; implement a latest-frame YOLO adapter with configured CPU/CUDA selection. Keep the shipped class map empty and never substitute pretrained weights.
+3. Implement class-map-driven event rules, stable event/log IDs, stale-to-unknown transitions, warning publication and trip/interrupt finalization. Unknown classes cannot create a driver event.
+4. Implement bounded FFmpeg segment workers using only active-trip frames; persist open/finalized/error metadata, checksums and atomic file renames. Recover open metadata as unavailable after restart without deleting files.
+5. Add MJPEG and Range playback contracts, AI endpoints and one `/ws/live` event stream; report real resource metrics and null for unsupported GPU/temperature sensors.
+6. [x] Run unit/API/WebSocket tests and x86 Docker integration using the temporary, explicitly named FFmpeg-generated test video as the configured local camera source. Verify playback Range, trip/video persistence across container recreation, healthy startup with no weights, and graceful shutdown. The verification container was also restarted with no camera or weights; camera/model unavailable reasons were accurate, finalized trip/video data persisted, and an active trip recovered as `interrupted`. Temporary container and bind data are removed after the final checkpoint.
+
+**Verification record:** **47 backend tests passed** (`backend/.venv/bin/pytest backend/tests -q`); Python compilation, shell syntax, and `git diff --check` passed. The final `linux/amd64` image built successfully and ran healthy with `unless-stopped`. In-container replay capture, MJPEG, simulator trip start/end, three H.264 segments, FFmpeg decode, HTTP Range 206, shared WebSocket snapshots, no-camera/no-model startup, SQLite/video persistence, and interrupted-trip recovery were verified. After container recreation, all three replay segments remained available; missing camera was `source_open_failed`, missing weights were `model_weights_missing`, driver state was `unknown`, and detections were empty. Regression tests cover `/dev/video0` source handling and recording retry on a subsequent trip after an error. No detector fixture was enabled in the application container. Temporary containers, image tags, and bind data were removed. Docker Jetson build/runtime and actual inference accuracy remain unverified.
+
+**Database change:** Schema version 2 adds nullable `events.class_name` to preserve the configured model label alongside the normalized event taxonomy. Existing video segment metadata and bounded AI-log tables are reused; v1 upgrade and persistence are covered by tests.
+
+**Review focus:** `test_camera_single_owner_and_latest_frame`; `test_missing_model_is_unavailable_without_detector_output`; `test_temporal_event_uses_capture_timestamps_and_marks_interruption`; `test_ai_events_and_logs_persist_with_stable_ids`; `test_video_segments_finalize_and_survive_restart`; `test_video_endpoint_supports_range_requests`; `test_websocket_publishes_ai_status_and_logs`; `test_health_metrics_are_measured_or_null`.
+
+**Open hardware/configuration gates:** Actual YOLO26n accuracy is unverified until approved weights and class mapping are mounted. Physical camera recovery/performance and Jetson CUDA/GPU/temperature readings remain unverified until tested on target hardware. Confidence thresholds, duration rules, cooldown, retention and disk reserve remain configuration-owned; no safety values are enabled by default. Audible alert output is not implemented; the backend publishes driver alert state changes over the shared WebSocket for a future UI consumer.
 
 ## 11. Acceptance tests / release gates
 

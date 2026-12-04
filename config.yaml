@@ -18,11 +18,20 @@ camera:
   width: 640
   height: 480
   fps: 30
+  preview_fps: 10
+  reconnect_seconds: 1
+  recording_queue_size: 8
+  loop_file: false
 recording:
   segment_seconds: 60
   bitrate_bps: 2000000
+  disk_reserve_bytes: 0
 ai:
   model_path: null
+  model_version: null
+  device: auto
+  stale_timeout_seconds: 2
+  log_max_rows: 5000
   class_map: {}
 server:
   host: 127.0.0.1

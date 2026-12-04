@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -8,6 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app import main
 from app.config import PROJECT_ROOT, Settings
+from app.services.camera import Frame
 
 
 @pytest.fixture
@@ -38,11 +40,18 @@ async def test_rest_contracts_and_error_envelopes(monkeypatch, tmp_path):
             assert dashboard["driver_status"] == "unknown"
             ai = (await client.get("/api/ai/status")).json()
             assert ai["camera_status"] == "unavailable"
-            assert ai["camera_unavailable_reason"] == "camera_capture_not_implemented"
+            assert ai["camera_unavailable_reason"] in {"opencv_unavailable", "source_open_failed", "source_file_missing"}
             assert ai["model_status"] == "not_configured"
             assert ai["unavailable_reason"] == "model_weights_not_configured"
+            assert ai["detections"] == []
+            logs = (await client.get("/api/ai/logs")).json()["items"]
+            assert any("YOLO26n unavailable" in row["message"] for row in logs)
             assert (await client.get("/api/sync/status")).json()["status"] == "not_configured"
-            assert (await client.get("/api/system/health")).json()["gps_status"] == "simulated"
+            health = (await client.get("/api/system/health")).json()
+            assert health["gps_status"] == "simulated"
+            assert health["ai_status"] == "unavailable"
+            for metric in ("cpu_percent", "gpu_percent", "ram_percent", "disk_percent", "temperature_c"):
+                assert health[metric] is None or isinstance(health[metric], (int, float))
             assert (await client.get("/api/camera/stream")).status_code == 503
 
             body = {"request_id": "start-1"}
@@ -60,6 +69,56 @@ async def test_rest_contracts_and_error_envelopes(monkeypatch, tmp_path):
             assert (await client.get("/api/trips?limit=0")).status_code == 422
 
 
+@pytest.mark.anyio
+async def test_mjpeg_uses_only_detection_overlay_for_the_matching_frame(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "settings", make_settings(tmp_path))
+    async with main.app.router.lifespan_context(main.app):
+        runtime = main.app.state.runtime
+        frame = Frame(12, datetime.now(timezone.utc), 1.0, object(), b"raw-jpeg")
+        runtime.camera.latest_frame = lambda: frame
+        status_calls = 0
+
+        def camera_status():
+            nonlocal status_calls
+            status_calls += 1
+            return {"status": "available" if status_calls <= 2 else "unavailable"}
+
+        runtime.camera.status = camera_status
+        runtime.inference.latest_result = lambda: SimpleNamespace(frame_sequence=12, preview_jpeg=b"matched-overlay")
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            response = await client.get("/api/camera/stream")
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("multipart/x-mixed-replace; boundary=frame")
+            assert b"--frame" in response.content
+            assert b"matched-overlay" in response.content
+            assert b"raw-jpeg" not in response.content
+
+
+@pytest.mark.anyio
+async def test_video_playback_supports_byte_ranges_and_rejects_unsatisfiable_ranges(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "settings", make_settings(tmp_path))
+    async with main.app.router.lifespan_context(main.app):
+        runtime = main.app.state.runtime
+        trip, _ = runtime.repository.start_trip("range-trip", "driver", "device", "simulator")
+        video_root = runtime.settings.data_dir / "videos"
+        video_root.mkdir(parents=True, exist_ok=True)
+        video_path = video_root / "range.mp4"
+        video_path.write_bytes(b"0123456789")
+        runtime.repository.create_video_segment(
+            "range-segment", trip["trip_uuid"], "2026-01-01T00:00:00Z", str(video_path), "replay",
+        )
+        runtime.repository.finalize_video_segment(
+            "range-segment", "2026-01-01T00:00:01Z", str(video_path), 10, "test-sha256",
+        )
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as client:
+            partial = await client.get("/api/videos/range-segment", headers={"Range": "bytes=2-5"})
+            assert partial.status_code == 206
+            assert partial.headers["content-range"] == "bytes 2-5/10"
+            assert partial.content == b"2345"
+            invalid = await client.get("/api/videos/range-segment", headers={"Range": "bytes=20-30"})
+            assert invalid.status_code == 416
+
+
 class ClosingWebSocket:
     def __init__(self, runtime, close_after):
         self.app = SimpleNamespace(state=SimpleNamespace(runtime=runtime))
@@ -73,6 +132,25 @@ class ClosingWebSocket:
         self.messages.append(message)
         if len(self.messages) >= self.close_after:
             raise WebSocketDisconnect(code=1000)
+
+
+class PublishingWebSocket(ClosingWebSocket):
+    def __init__(self, runtime, close_after):
+        super().__init__(runtime, close_after)
+        self.published = False
+
+    async def send_json(self, message):
+        await super().send_json(message)
+        if message["type"] == "dashboard.update" and not self.published:
+            self.published = True
+            self.app.state.runtime.publish_message("ai.log", {
+                "log_id": "ws-log", "ts": message["ts"], "level": "WARNING",
+                "message": "fixture websocket update",
+            })
+            self.app.state.runtime.publish_message("driver.alert", {
+                "driver_status": "warning", "severity": 2, "message": "fixture alert",
+            })
+            self.app.state.runtime.publish_message("ai.event", {"event_id": "ws-event"})
 
 
 @pytest.mark.anyio
@@ -92,6 +170,19 @@ async def test_websocket_emits_versioned_snapshots(monkeypatch, tmp_path):
         assert {message["type"] for message in websocket.messages} >= {
             "dashboard.update", "ai.status", "trip.changed", "sync.update", "health.update",
         }
+
+
+@pytest.mark.anyio
+async def test_websocket_delivers_ai_log_event_and_driver_alert_on_same_connection(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "settings", make_settings(tmp_path))
+    async with main.app.router.lifespan_context(main.app):
+        websocket = PublishingWebSocket(main.app.state.runtime, close_after=9)
+        await main.live_updates(websocket)
+        assert {message["type"] for message in websocket.messages} >= {
+            "ai.log", "ai.event", "driver.alert", "ai.status",
+        }
+        sequences = [message["seq"] for message in websocket.messages]
+        assert sequences == sorted(sequences)
 
 
 @pytest.mark.anyio

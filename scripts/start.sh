@@ -19,11 +19,18 @@ env_file_args=()
 if [[ -f "$AIDAS_ROOT_DIR/.env" ]]; then
   env_file_args+=(--env-file "$AIDAS_ROOT_DIR/.env")
 fi
+camera_device_args=()
+for camera_device in /dev/video*; do
+  if [[ -e "$camera_device" ]]; then
+    camera_device_args+=(--device "$camera_device:$camera_device")
+  fi
+done
 docker run -d \
   --name "$AIDAS_CONTAINER_NAME" \
   --restart unless-stopped \
   "${runtime_args[@]}" \
   "${env_file_args[@]}" \
+  "${camera_device_args[@]}" \
   -p "127.0.0.1:${AIDAS_PORT:-8000}:8000" \
   --mount "type=bind,src=$AIDAS_ROOT_DIR/data/runtime,dst=/data" \
   --mount "type=bind,src=$AIDAS_ROOT_DIR/data/videos,dst=/data/videos" \

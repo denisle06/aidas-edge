@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
 from mimetypes import guess_type
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -12,7 +11,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .config import load_settings
@@ -84,63 +83,28 @@ def dashboard_snapshot(runtime: Runtime) -> dict[str, Any]:
         sample = runtime.repository.latest_sample(trip["trip_uuid"])
         if sample and sample["speed_kmh"] is not None:
             age = (now - parse_utc(sample["ts"])).total_seconds()
-            if 0 <= age <= settings.stale_timeout_seconds:
+            if 0 <= age <= runtime.settings.stale_timeout_seconds:
                 speed = sample["speed_kmh"]
+    driver = runtime.events.snapshot(now)
     return {
         "trip_uuid": trip["trip_uuid"] if trip else None,
         "trip_status": trip["status"] if trip else "idle",
-        "driver_id": trip["driver_id"] if trip else settings.driver_id,
+        "driver_id": trip["driver_id"] if trip else runtime.settings.driver_id,
         "speed_kmh": speed,
         "duration_seconds": trip["duration_seconds"] if trip else 0,
         "distance_km": trip["distance_km"] if trip else 0,
-        "driver_status": "unknown",
-        "source": trip["source"] if trip else settings.telemetry_mode,
+        "driver_status": driver["driver_status"],
+        "source": trip["source"] if trip else runtime.settings.telemetry_mode,
         "updated_at": utc_iso(now),
     }
 
 
 def ai_snapshot(runtime: Runtime) -> dict[str, Any]:
-    model_status = (
-        "not_configured" if settings.model_path is None
-        else "missing" if not settings.model_path.is_file()
-        else "inference_unavailable"
-    )
-    return {
-        "model_name": "YOLO26n",
-        "model_version": None,
-        "model_status": model_status,
-        "unavailable_reason": "model_weights_not_configured" if model_status == "not_configured" else "model_weights_missing" if model_status == "missing" else "inference_not_implemented",
-        "driver_status": "unknown",
-        "confidence": None,
-        "inference_fps": None,
-        "latency_ms": None,
-        "camera_status": "unavailable",
-        "camera_unavailable_reason": "camera_capture_not_implemented",
-        "updated_at": utc_iso(datetime.now(timezone.utc)),
-        "source": "edge-dms",
-        "status": "unavailable",
-    }
+    return runtime.ai_status()
 
 
 def health_snapshot(runtime: Runtime) -> dict[str, Any]:
-    try:
-        usage = shutil.disk_usage(settings.data_dir)
-        disk_percent = usage.used / usage.total * 100
-    except OSError:
-        disk_percent = None
-    return {
-        "cpu_percent": None,
-        "gpu_percent": None,
-        "ram_percent": None,
-        "disk_percent": disk_percent,
-        "temperature_c": None,
-        "network_status": "unknown",
-        "platform_reachable": False,
-        "camera_status": "unavailable",
-        "gps_status": "simulated" if settings.telemetry_mode == "simulator" else "unavailable",
-        "telemetry_source": settings.telemetry_mode,
-        "updated_at": utc_iso(datetime.now(timezone.utc)),
-    }
+    return {**runtime.health_status(), "updated_at": utc_iso(datetime.now(timezone.utc))}
 
 
 def sync_snapshot(runtime: Runtime) -> dict[str, Any]:
@@ -178,17 +142,41 @@ async def get_ai_logs(request: Request, limit: int = Query(default=50, ge=1, le=
 
 
 @app.get("/api/camera/stream")
-async def get_camera_stream():
-    raise HTTPException(status_code=503, detail="Camera capture is unavailable")
+async def get_camera_stream(request: Request):
+    runtime = _runtime(request)
+    if runtime.camera.status()["status"] != "available":
+        raise HTTPException(status_code=503, detail="Camera capture is unavailable")
+
+    async def frames():
+        sequence = 0
+        interval = 1 / runtime.settings.camera_preview_fps
+        while runtime.camera.status()["status"] == "available":
+            frame = runtime.camera.latest_frame()
+            if frame and frame.sequence > sequence:
+                result = runtime.inference.latest_result()
+                jpeg = result.preview_jpeg if result and result.frame_sequence == frame.sequence else frame.jpeg
+                if jpeg:
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n"
+                sequence = frame.sequence
+            await asyncio.sleep(interval)
+
+    return StreamingResponse(
+        frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+    )
 
 
 @app.post("/api/trips/start")
 async def start_trip(body: StartTripRequest, request: Request):
     runtime = _runtime(request)
-    if settings.telemetry_mode != "simulator":
-        raise HTTPException(status_code=503, detail=f"Telemetry source {settings.telemetry_mode!r} is not available")
+    if runtime.settings.telemetry_mode != "simulator":
+        raise HTTPException(status_code=503, detail=f"Telemetry source {runtime.settings.telemetry_mode!r} is not available")
     try:
-        return runtime.trips.start(body.request_id, body.driver_id or settings.driver_id, settings.device_id, settings.telemetry_mode)
+        return runtime.start_trip(
+            body.request_id, body.driver_id or runtime.settings.driver_id,
+            runtime.settings.device_id, runtime.settings.telemetry_mode,
+        )
     except ConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -196,7 +184,7 @@ async def start_trip(body: StartTripRequest, request: Request):
 @app.post("/api/trips/end")
 async def end_trip(body: EndTripRequest, request: Request):
     try:
-        return _runtime(request).trips.end(body.request_id, body.trip_uuid)
+        return await _runtime(request).end_trip(body.request_id, body.trip_uuid)
     except ConflictError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 
@@ -252,7 +240,7 @@ async def get_video(segment_id: str, request: Request):
     if segment["local_deleted_at"]:
         raise HTTPException(status_code=410, detail="Video segment has expired")
     video_path = Path(segment["file_path"]).resolve()
-    videos_root = (settings.data_dir / "videos").resolve()
+    videos_root = (runtime.settings.data_dir / "videos").resolve()
     if not video_path.is_relative_to(videos_root) or not video_path.is_file() or segment["recording_state"] != "finalized":
         raise HTTPException(status_code=410, detail="Video segment is unavailable")
     return FileResponse(video_path, media_type=segment["mime_type"], filename=None, content_disposition_type="inline")
@@ -291,9 +279,15 @@ async def get_frontend(path: str):
 async def live_updates(websocket: WebSocket):
     await websocket.accept()
     runtime: Runtime = websocket.app.state.runtime
+    last_event_sequence = runtime.latest_message_sequence()
     last_health_sent = 0.0
     try:
         while True:
+            changes = runtime.messages_since(last_event_sequence)
+            for message in changes:
+                outgoing = {**message, "seq": runtime.next_sequence()}
+                await asyncio.wait_for(websocket.send_json(outgoing), timeout=2)
+                last_event_sequence = max(last_event_sequence, message["seq"])
             snapshots = [
                 ("dashboard.update", dashboard_snapshot(runtime)),
                 ("ai.status", ai_snapshot(runtime)),

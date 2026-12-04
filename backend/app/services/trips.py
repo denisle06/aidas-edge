@@ -32,3 +32,15 @@ class TripManager:
             ended = self.repository.end_trip(request_id, trip_uuid, elapsed)
             self._started_at.pop(trip_uuid, None)
             return ended
+
+    def begin_finalization(self, request_id: str, trip_uuid: str) -> dict[str, Any]:
+        with self._lock:
+            trip = self.repository.current_trip()
+            elapsed = self.elapsed_seconds(trip) if trip and trip["trip_uuid"] == trip_uuid else None
+            return self.repository.begin_trip_finalization(request_id, trip_uuid, elapsed)
+
+    def mark_finalized(self, trip_uuid: str) -> dict[str, Any]:
+        with self._lock:
+            result = self.repository.complete_trip_finalization(trip_uuid)
+            self._started_at.pop(trip_uuid, None)
+            return result

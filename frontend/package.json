@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
-  "scripts": { "dev": "vite", "build": "tsc -b && vite build", "preview": "vite preview" },
+  "scripts": { "dev": "vite", "typecheck": "tsc -b --pretty false", "build": "npm run typecheck && vite build", "test": "node --experimental-strip-types tests/api.test.mjs", "preview": "vite preview" },
   "dependencies": { "@emotion/react": "^11.14.0", "@emotion/styled": "^11.14.0", "@mui/material": "^7.3.0", "react": "^19.1.0", "react-dom": "^19.1.0" },
   "devDependencies": { "@types/react": "^19.1.0", "@types/react-dom": "^19.1.0", "@vitejs/plugin-react": "^4.4.1", "typescript": "^5.8.3", "vite": "^6.3.5" }
 }

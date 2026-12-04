@@ -453,6 +453,206 @@ class Repository:
         next_cursor = encode_cursor(page[-1]["ts"], page[-1]["log_id"]) if len(rows) > limit and page else None
         return {"items": [dict(row) for row in page], "next_cursor": next_cursor}
 
+    def initialize_sync_schedule(self, now: str, next_attempt: str) -> dict[str, Any]:
+        with self.database.transaction() as connection:
+            state = connection.execute("SELECT * FROM sync_state WHERE singleton=1").fetchone()
+            if state["next_scheduled_at"] is None:
+                connection.execute("UPDATE sync_state SET next_scheduled_at=? WHERE singleton=1", (next_attempt,))
+            connection.execute("UPDATE sync_items SET status='pending' WHERE status='uploading' AND record_type!='video'")
+            connection.execute(
+                "UPDATE sync_batches SET status='retry_waiting',next_attempt_at=? WHERE status IN ('uploading','failed')",
+                (now,),
+            )
+            return dict(connection.execute("SELECT * FROM sync_state WHERE singleton=1").fetchone())
+
+    def set_next_sync_at(self, timestamp: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("UPDATE sync_state SET next_scheduled_at=? WHERE singleton=1", (timestamp,))
+
+    def sync_batch(self, batch_id: str) -> dict[str, Any] | None:
+        with self.database.connection() as connection:
+            row = connection.execute("SELECT * FROM sync_batches WHERE batch_id=?", (batch_id,)).fetchone()
+        return dict(row) if row else None
+
+    def current_sync_batch(self) -> dict[str, Any] | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM sync_batches WHERE status!='completed' ORDER BY created_at,batch_id LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
+
+    def create_sync_batch(self, batch_id: str, created_at: str) -> dict[str, Any] | None:
+        """Snapshot all eligible records in one transaction; batch windows are display metadata only."""
+        window_start: str | None = None
+        window_end: str | None = None
+        total_bytes = 0
+        with self.database.transaction() as connection:
+            prior = connection.execute(
+                "SELECT * FROM sync_batches WHERE status!='completed' ORDER BY created_at,batch_id LIMIT 1"
+            ).fetchone()
+            if prior:
+                return dict(prior)
+            connection.execute(
+                "INSERT INTO sync_batches(batch_id,window_start,window_end,created_at,status) VALUES(?,?,?,?, 'pending')",
+                (batch_id, created_at, created_at, created_at),
+            )
+
+            def add_item(record_type: str, record_id: str, revision: int, payload: dict[str, Any], media_bytes: int = 0) -> None:
+                nonlocal total_bytes
+                snapshot = json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False)
+                size = len(snapshot.encode("utf-8")) + media_bytes
+                connection.execute(
+                    "INSERT INTO sync_items(item_id,batch_id,record_type,record_id,record_revision,payload_snapshot,size_bytes,status) VALUES(?,?,?,?,?,?,?,'pending')",
+                    (str(uuid.uuid4()), batch_id, record_type, record_id, revision, snapshot, size),
+                )
+                total_bytes += size
+
+            def include_time(*values: str | None) -> None:
+                nonlocal window_start, window_end
+                for value in values:
+                    if value:
+                        window_start = value if window_start is None else min(window_start, value)
+                        window_end = value if window_end is None else max(window_end, value)
+
+            for row in connection.execute("SELECT * FROM trips WHERE revision>acked_revision ORDER BY trip_uuid"):
+                payload = {
+                    "trip_uuid": row["trip_uuid"], "short_id": row["driver_id"], "revision": row["revision"],
+                    "start_time": row["start_time"], "end_time": row["end_time"],
+                    "duration_seconds": row["duration_seconds"], "distance_km": row["distance_km"],
+                    "source": row["source"], "origin": row["origin"], "status": row["status"],
+                }
+                add_item("trip", row["trip_uuid"], row["revision"], payload)
+                include_time(row["start_time"], row["end_time"])
+            for row in connection.execute(
+                "SELECT sample_id,trip_uuid,ts,lat,lon,speed_kmh,heading,accel_g,source FROM gps_samples WHERE acked_at IS NULL ORDER BY ts,sample_id"
+            ):
+                payload = {
+                    "sample_id": row["sample_id"], "trip_uuid": row["trip_uuid"], "ts": row["ts"],
+                    "lat": row["lat"], "lon": row["lon"], "speed": row["speed_kmh"],
+                    "heading": row["heading"], "accel_g": row["accel_g"], "source": row["source"],
+                }
+                add_item("gps_sample", row["sample_id"], 0, payload)
+                include_time(row["ts"])
+            for row in connection.execute(
+                "SELECT e.*,t.driver_id FROM events e JOIN trips t USING(trip_uuid) WHERE e.acked_at IS NULL ORDER BY e.ts,e.event_id"
+            ):
+                payload = {
+                    "event_id": row["event_id"], "trip_uuid": row["trip_uuid"], "short_id": row["driver_id"],
+                    "ts": row["ts"], "param": row["param"], "subparam": row["subparam"], "detail": row["detail"],
+                    "duration": row["duration_seconds"], "level": row["severity"], "model_name": row["model_name"],
+                    "model_version": row["model_version"], "confidence": row["confidence"],
+                    "end_time": row["end_time"], "source": row["source"], "truncated": bool(row["truncated"]),
+                }
+                if row["lat"] is not None:
+                    payload["lat"] = row["lat"]
+                if row["lon"] is not None:
+                    payload["lon"] = row["lon"]
+                add_item("event", row["event_id"], 0, payload)
+                include_time(row["ts"], row["end_time"])
+            for row in connection.execute(
+                """SELECT segment_id,trip_uuid,start_time,end_time,size_bytes,sha256,mime_type,source
+                   FROM video_segments WHERE acked_at IS NULL AND recording_state='finalized' ORDER BY start_time,segment_id"""
+            ):
+                payload = {
+                    "segment_id": row["segment_id"], "trip_uuid": row["trip_uuid"], "start_time": row["start_time"],
+                    "end_time": row["end_time"], "size_bytes": row["size_bytes"], "sha256": row["sha256"],
+                    "mime_type": row["mime_type"], "source": row["source"],
+                }
+                add_item("video", row["segment_id"], 0, payload, row["size_bytes"])
+                include_time(row["start_time"], row["end_time"])
+
+            count = connection.execute("SELECT COUNT(*) n FROM sync_items WHERE batch_id=?", (batch_id,)).fetchone()["n"]
+            if not count:
+                connection.execute("DELETE FROM sync_batches WHERE batch_id=?", (batch_id,))
+                return None
+            connection.execute(
+                "UPDATE sync_batches SET window_start=?,window_end=?,total_bytes=? WHERE batch_id=?",
+                (window_start or created_at, window_end or created_at, total_bytes, batch_id),
+            )
+            return dict(connection.execute("SELECT * FROM sync_batches WHERE batch_id=?", (batch_id,)).fetchone())
+
+    def sync_items_for_type(self, batch_id: str, record_type: str) -> list[dict[str, Any]]:
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                """SELECT * FROM sync_items WHERE batch_id=? AND record_type=? AND status IN ('pending','uploading')
+                   ORDER BY record_id,record_revision LIMIT 500""",
+                (batch_id, record_type),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_sync_batch_status(self, batch_id: str, status: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute("UPDATE sync_batches SET status=? WHERE batch_id=?", (status, batch_id))
+
+    def set_sync_items_status(self, item_ids: list[str], status: str) -> None:
+        if not item_ids:
+            return
+        with self.database.transaction() as connection:
+            connection.executemany(
+                "UPDATE sync_items SET status=? WHERE item_id=? AND status!='acked'",
+                [(status, item_id) for item_id in item_ids],
+            )
+
+    def acknowledge_sync_items(self, batch_id: str, item_ids: list[str]) -> None:
+        if not item_ids:
+            return
+        timestamp = now_iso()
+        placeholders = ",".join("?" for _ in item_ids)
+        with self.database.transaction() as connection:
+            rows = connection.execute(
+                f"SELECT * FROM sync_items WHERE batch_id=? AND item_id IN ({placeholders})", [batch_id, *item_ids],
+            ).fetchall()
+            if len(rows) != len(set(item_ids)):
+                raise ConflictError("Platform ACK referenced an item outside the active manifest")
+            acked_size = 0
+            for row in rows:
+                if row["status"] == "acked":
+                    continue
+                record_type, record_id = row["record_type"], row["record_id"]
+                if record_type == "trip":
+                    connection.execute("UPDATE trips SET acked_revision=MAX(acked_revision,?) WHERE trip_uuid=?", (row["record_revision"], record_id))
+                elif record_type == "gps_sample":
+                    connection.execute("UPDATE gps_samples SET acked_at=? WHERE sample_id=?", (timestamp, record_id))
+                elif record_type == "event":
+                    connection.execute("UPDATE events SET acked_at=? WHERE event_id=?", (timestamp, record_id))
+                elif record_type == "video":
+                    connection.execute("UPDATE video_segments SET acked_at=? WHERE segment_id=?", (timestamp, record_id))
+                connection.execute("UPDATE sync_items SET status='acked',acked_at=? WHERE item_id=?", (timestamp, row["item_id"]))
+                acked_size += row["size_bytes"]
+            connection.execute("UPDATE sync_batches SET acknowledged_bytes=acknowledged_bytes+? WHERE batch_id=?", (acked_size, batch_id))
+            remaining = connection.execute("SELECT COUNT(*) n FROM sync_items WHERE batch_id=? AND status!='acked'", (batch_id,)).fetchone()["n"]
+            if remaining == 0:
+                connection.execute(
+                    "UPDATE sync_batches SET status='completed',completed_at=?,next_attempt_at=NULL,last_error=NULL WHERE batch_id=?",
+                    (timestamp, batch_id),
+                )
+                connection.execute(
+                    "UPDATE sync_state SET last_successful_sync_at=?,last_completed_window_end=(SELECT window_end FROM sync_batches WHERE batch_id=?) WHERE singleton=1",
+                    (timestamp, batch_id),
+                )
+
+    def mark_sync_retry(self, batch_id: str, next_attempt_at: str, error: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE sync_batches SET status='retry_waiting',retry_count=retry_count+1,next_attempt_at=?,last_error=? WHERE batch_id=?",
+                (next_attempt_at, error, batch_id),
+            )
+
+    def mark_sync_failed(self, batch_id: str, error: str) -> None:
+        with self.database.transaction() as connection:
+            connection.execute(
+                "UPDATE sync_batches SET status='failed',last_error=?,next_attempt_at=NULL WHERE batch_id=?",
+                (error, batch_id),
+            )
+
+    def sync_overview(self) -> dict[str, Any]:
+        with self.database.connection() as connection:
+            state = dict(connection.execute("SELECT * FROM sync_state WHERE singleton=1").fetchone())
+            row = connection.execute(
+                "SELECT * FROM sync_batches WHERE status!='completed' ORDER BY created_at,batch_id LIMIT 1"
+            ).fetchone()
+        return {"state": state, "batch": dict(row) if row else None}
+
     def sync_counts(self) -> tuple[int, int]:
         with self.database.connection() as connection:
             trip_count = connection.execute("SELECT COUNT(*) n FROM trips WHERE revision>acked_revision").fetchone()["n"]

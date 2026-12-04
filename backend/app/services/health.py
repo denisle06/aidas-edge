@@ -47,11 +47,29 @@ def _system_metrics() -> tuple[float | None, float | None, float | None, float |
     return cpu, gpu, ram, temperature
 
 
+def network_status() -> str:
+    try:
+        psutil = importlib.import_module("psutil")
+        stats = psutil.net_if_stats()
+        addresses = psutil.net_if_addrs()
+        for name, status in stats.items():
+            if name == "lo" or not status.isup:
+                continue
+            for address in addresses.get(name, []):
+                value = getattr(address, "address", "").split("%", 1)[0]
+                if value and value not in {"127.0.0.1", "::1"}:
+                    return "connected"
+        return "disconnected"
+    except (ImportError, AttributeError, OSError, NotImplementedError):
+        return "unknown"
+
+
 def health_snapshot(
     settings: Any,
     camera: dict[str, Any],
     ai: dict[str, Any],
     recording: dict[str, Any],
+    platform_reachable: bool = False,
 ) -> dict[str, Any]:
     cpu, gpu, ram, temperature = _system_metrics()
     try:
@@ -65,8 +83,8 @@ def health_snapshot(
         "ram_percent": ram,
         "disk_percent": disk_percent,
         "temperature_c": temperature,
-        "network_status": "unknown",
-        "platform_reachable": False,
+        "network_status": network_status(),
+        "platform_reachable": platform_reachable,
         "camera_status": camera.get("status", "unavailable"),
         "ai_status": ai.get("status", "unavailable"),
         "gps_status": "simulated" if settings.telemetry_mode == "simulator" else "unavailable",

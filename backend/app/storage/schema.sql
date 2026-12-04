@@ -113,12 +113,14 @@ CREATE TABLE IF NOT EXISTS sync_items (
     UNIQUE(record_type, record_id, record_revision)
 );
 CREATE INDEX IF NOT EXISTS sync_items_status_idx ON sync_items(status, batch_id);
+CREATE INDEX IF NOT EXISTS sync_items_manifest_idx ON sync_items(batch_id, record_type, status, record_id, record_revision);
 CREATE TABLE IF NOT EXISTS sync_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     last_successful_sync_at TEXT,
     last_completed_window_end TEXT,
     next_scheduled_at TEXT
 );
+CREATE INDEX IF NOT EXISTS sync_batches_status_idx ON sync_batches(status, created_at, batch_id);
 INSERT OR IGNORE INTO sync_state(singleton) VALUES (1);
 
 CREATE TABLE IF NOT EXISTS schema_meta (

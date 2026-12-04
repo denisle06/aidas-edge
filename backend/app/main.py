@@ -108,22 +108,7 @@ def health_snapshot(runtime: Runtime) -> dict[str, Any]:
 
 
 def sync_snapshot(runtime: Runtime) -> dict[str, Any]:
-    pending_count, _pending_media_bytes = runtime.repository.sync_counts()
-    metadata = runtime.repository.sync_metadata()
-    state = metadata["state"]
-    return {
-        "status": "not_configured" if not settings.platform_base_url else "unavailable",
-        "active_batch_id": None,
-        "total_bytes": 0,
-        "acknowledged_bytes": 0,
-        "transferring_bytes": 0,
-        "upload_bps": None,
-        "pending_count": pending_count,
-        "last_successful_sync_at": state["last_successful_sync_at"],
-        "next_scheduled_at": state["next_scheduled_at"],
-        "platform_reachable": False,
-        "last_error": None if not settings.platform_base_url else "Platform sync worker is unavailable",
-    }
+    return runtime.sync.snapshot()
 
 
 @app.get("/api/dashboard")

@@ -20,7 +20,7 @@ class Database:
             if "class_name" not in event_columns:
                 connection.execute("ALTER TABLE events ADD COLUMN class_name TEXT")
             connection.execute(
-                "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (2, strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
+                "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
             )
             connection.commit()
 

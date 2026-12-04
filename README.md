@@ -2,8 +2,9 @@
 
 Standalone, simulation-first AiDAS Edge runtime. BE-1 trip capture and telemetry
 remain available alongside the BE-2 camera, optional YOLO26n inference, event,
-and video pipeline. Platform synchronization and the four React pages remain
-future work.
+and video pipeline. BE-3 Platform synchronization is implemented against the
+documented receiver contract; integration with a deployed receiver and the
+four-page UI remain separate work.
 
 ## Stack
 
@@ -60,6 +61,18 @@ Environment variables can override device, driver, data directory, telemetry,
 camera source, model path/device, Platform URL and bind address. The backend
 defaults to loopback. Do not expose it on a network without the approved
 authentication and network controls.
+
+## Configure Platform sync
+
+Set `sync.platform_base_url` (or `AIDAS_PLATFORM_BASE_URL`) and provide the
+device-bound API key through the configured `sync.api_key_env` (default
+`AIDAS_DEVICE_API_KEY`). The worker snapshots unacknowledged records every 30
+minutes, resumes durable batches after restart, and uploads finalized video
+segments directly to receiver-issued presigned object-storage URLs. Without a
+Platform URL, `/api/sync/status` reports `not_configured` and retains queued
+data. The in-project receiver fixture verifies the wire contract; a real
+Platform and S3-compatible endpoint are still required for two-machine/media
+integration acceptance.
 
 ## Seed historical trips
 

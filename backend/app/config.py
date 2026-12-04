@@ -45,6 +45,10 @@ class Settings:
     ai_stale_timeout_seconds: float = 2.0
     ai_model_version: str | None = None
     ai_log_max_rows: int = 5_000
+    sync_interval_seconds: float = 1800.0
+    sync_chunk_rows: int = 500
+    sync_chunk_bytes: int = 1_048_576
+    sync_poll_seconds: float = 5.0
 
 
 def _resolve_path(value: str | Path, root: Path) -> Path:
@@ -96,6 +100,10 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     camera_queue_size = int(os.getenv("AIDAS_CAMERA_RECORDING_QUEUE_SIZE", camera.get("recording_queue_size", 8)))
     ai_stale_timeout = float(os.getenv("AIDAS_AI_STALE_TIMEOUT_SECONDS", ai.get("stale_timeout_seconds", 2)))
     ai_log_max_rows = int(ai.get("log_max_rows", 5_000))
+    sync_interval = float(os.getenv("AIDAS_SYNC_INTERVAL_SECONDS", sync.get("interval_seconds", 1800)))
+    sync_chunk_rows = int(os.getenv("AIDAS_SYNC_CHUNK_ROWS", sync.get("chunk_rows", 500)))
+    sync_chunk_bytes = int(os.getenv("AIDAS_SYNC_CHUNK_BYTES", sync.get("chunk_bytes", 1_048_576)))
+    sync_poll_seconds = float(os.getenv("AIDAS_SYNC_POLL_SECONDS", sync.get("poll_seconds", 5)))
     camera_width = int(camera.get("width", 640))
     camera_height = int(camera.get("height", 480))
     camera_fps = int(camera.get("fps", 30))
@@ -116,6 +124,10 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         or recording_reserve < 0
         or camera_queue_size < 1
         or ai_log_max_rows < 1
+        or not math.isfinite(sync_interval) or sync_interval <= 0
+        or sync_chunk_rows < 1 or sync_chunk_rows > 500
+        or sync_chunk_bytes < 1024 or sync_chunk_bytes > 1_048_576
+        or not math.isfinite(sync_poll_seconds) or sync_poll_seconds <= 0
         or camera_width < 1
         or camera_height < 1
         or not 1 <= camera_fps <= 120
@@ -161,4 +173,8 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         ai_stale_timeout_seconds=ai_stale_timeout,
         ai_model_version=ai.get("model_version"),
         ai_log_max_rows=ai_log_max_rows,
+        sync_interval_seconds=sync_interval,
+        sync_chunk_rows=sync_chunk_rows,
+        sync_chunk_bytes=sync_chunk_bytes,
+        sync_poll_seconds=sync_poll_seconds,
     )

@@ -84,8 +84,8 @@ Python 3.11 is recommended. Create a virtual environment from the project root:
 python -m venv .venv
 ```
 
-Activate it in PowerShell with ` .\.venv\Scripts\Activate.ps1`, in Command
-Prompt with ` .\.venv\Scripts\activate.bat`, or in a Unix shell with
+Activate it in PowerShell with `\.venv\Scripts\Activate.ps1`, in Command
+Prompt with `\.venv\Scripts\activate.bat`, or in a Unix shell with
 `source .venv/bin/activate`. Then install backend dependencies:
 
 ```sh

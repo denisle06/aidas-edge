@@ -85,7 +85,7 @@ def dashboard_snapshot(runtime: Runtime) -> dict[str, Any]:
             age = (now - parse_utc(sample["ts"])).total_seconds()
             if 0 <= age <= runtime.settings.stale_timeout_seconds:
                 speed = sample["speed_kmh"]
-    driver = runtime.events.snapshot(now)
+    driver = runtime.driver_snapshot(now)
     return {
         "trip_uuid": trip["trip_uuid"] if trip else None,
         "trip_status": trip["status"] if trip else "idle",
@@ -94,6 +94,9 @@ def dashboard_snapshot(runtime: Runtime) -> dict[str, Any]:
         "duration_seconds": trip["duration_seconds"] if trip else 0,
         "distance_km": trip["distance_km"] if trip else 0,
         "driver_status": driver["driver_status"],
+        "fatigue_risk_score": driver["fatigue_risk_score"],
+        "fatigue_risk_level": driver["fatigue_risk_level"],
+        "fatigue_risk_source": driver["fatigue_risk_source"],
         "source": trip["source"] if trip else runtime.settings.telemetry_mode,
         "updated_at": utc_iso(now),
     }
@@ -124,6 +127,21 @@ async def get_ai_status(request: Request):
 @app.get("/api/ai/logs")
 async def get_ai_logs(request: Request, limit: int = Query(default=50, ge=1, le=200), cursor: str | None = None):
     return _runtime(request).repository.list_ai_logs(limit, cursor)
+
+
+@app.get("/api/ai/events")
+async def get_ai_events(request: Request, trip_uuid: str | None = None, limit: int = Query(default=50,ge=1,le=200), cursor: str | None = None):
+    repo = _runtime(request).repository
+    trip = repo.get_trip(trip_uuid) if trip_uuid else repo.current_trip()
+    if not trip:
+        return {"items":[],"next_cursor":None}
+    page = repo.list_events(trip["trip_uuid"],limit,cursor)
+    page["items"] = [{
+        "log_id":row["event_id"],"event_id":row["event_id"],"trip_uuid":trip["trip_uuid"],
+        "driver_id":trip["driver_id"],"ts":row["ts"],"level":"ERROR" if row["severity"] == 3 else "WARNING",
+        "message":row["detail"] or row["type"],"source":row["source"],
+    } for row in page["items"] if row["type"].startswith("health.") and row["source"] == "edge-dms"]
+    return page
 
 
 @app.get("/api/camera/stream")
@@ -166,6 +184,51 @@ async def start_trip(body: StartTripRequest, request: Request):
         raise HTTPException(status_code=409, detail=str(error)) from error
 
 
+@app.get("/api/drivers")
+async def drivers(request: Request):
+    runtime = _runtime(request)
+    remote = []
+    if runtime.settings.platform_base_url:
+        try:
+            async with runtime.live_sync.client() as client:
+                response = await client.get("/acquisition/drivers")
+                response.raise_for_status()
+                remote = response.json()
+        except Exception:
+            pass
+    with runtime.database.connection() as conn:
+        local = [row[0] for row in conn.execute("SELECT DISTINCT driver_id FROM trips")]
+    remote_ids = [row if isinstance(row,str) else row["short_id"] for row in remote if isinstance(row,str) or (isinstance(row,dict) and isinstance(row.get("short_id"),str))] if isinstance(remote,list) else []
+    identifiers = {runtime.settings.driver_id,*local,*remote_ids}
+    return [{"short_id":driver} for driver in sorted(identifiers)]
+
+
+@app.post("/api/camera/browser/start")
+async def browser_start(request: Request):
+    runtime = _runtime(request)
+    await asyncio.to_thread(runtime.camera.enable_browser)
+    return {"enabled":True}
+
+
+@app.post("/api/camera/browser/frame")
+async def browser_frame(request: Request):
+    if request.headers.get("content-type", "").split(";")[0] != "image/jpeg":
+        raise HTTPException(415,"Expected image/jpeg")
+    data = bytearray()
+    async for chunk in request.stream():
+        data.extend(chunk)
+        if len(data) > 1024 * 1024:
+            raise HTTPException(413,"Frame exceeds 1 MiB")
+    import cv2
+    import numpy as np
+    pixels = await asyncio.to_thread(cv2.imdecode,np.frombuffer(data,dtype=np.uint8),cv2.IMREAD_COLOR)
+    if pixels is None or pixels.shape[0] * pixels.shape[1] > 1280 * 720:
+        raise HTTPException(400,"Use a JPEG frame no larger than 1280x720")
+    runtime = _runtime(request)
+    sequence = runtime.camera.submit_browser_frame(pixels,bytes(data))
+    return {"frame_sequence":sequence}
+
+
 @app.post("/api/trips/end")
 async def end_trip(body: EndTripRequest, request: Request):
     try:
@@ -189,6 +252,15 @@ async def get_trip_route(trip_uuid: str, request: Request):
     result = _runtime(request).repository.list_route(trip_uuid)
     if result is None:
         raise HTTPException(status_code=404, detail="Trip not found")
+    return result
+
+
+@app.get("/api/trips/{trip_uuid}/metrics")
+async def get_trip_metrics(trip_uuid: str, request: Request):
+    from .services.trip_metrics import trip_metrics
+    result = trip_metrics(_runtime(request).repository,trip_uuid)
+    if result is None:
+        raise HTTPException(404,"Trip not found")
     return result
 
 
@@ -266,6 +338,7 @@ async def live_updates(websocket: WebSocket):
     runtime: Runtime = websocket.app.state.runtime
     last_event_sequence = runtime.latest_message_sequence()
     last_health_sent = 0.0
+    last_dashboard_sent = 0.0
     try:
         while True:
             changes = runtime.messages_since(last_event_sequence)
@@ -273,12 +346,13 @@ async def live_updates(websocket: WebSocket):
                 outgoing = {**message, "seq": runtime.next_sequence()}
                 await asyncio.wait_for(websocket.send_json(outgoing), timeout=2)
                 last_event_sequence = max(last_event_sequence, message["seq"])
-            snapshots = [
-                ("dashboard.update", dashboard_snapshot(runtime)),
-                ("ai.status", ai_snapshot(runtime)),
-                ("trip.changed", runtime.repository.current_trip()),
-            ]
             now = asyncio.get_running_loop().time()
+            dashboard_due = now-last_dashboard_sent >= .5
+            snapshots = [("dashboard.update",dashboard_snapshot(runtime))] if dashboard_due else []
+            snapshots.append(("ai.status",ai_snapshot(runtime)))
+            if dashboard_due:
+                snapshots.append(("trip.changed",runtime.repository.current_trip()))
+                last_dashboard_sent = now
             if now - last_health_sent >= 1:
                 snapshots.extend((("sync.update", sync_snapshot(runtime)), ("health.update", health_snapshot(runtime))))
                 last_health_sent = now
@@ -287,6 +361,6 @@ async def live_updates(websocket: WebSocket):
                     "type": message_type, "boot_id": runtime.boot_id, "seq": runtime.next_sequence(),
                     "ts": utc_iso(datetime.now(timezone.utc)), "data": data,
                 }), timeout=2)
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
     except (WebSocketDisconnect, asyncio.TimeoutError):
         logger.debug("Live WebSocket closed")

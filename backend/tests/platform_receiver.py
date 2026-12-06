@@ -179,7 +179,7 @@ def make_receiver(
             not valid_utc(body.get("start_time")) or not valid_utc(body.get("end_time"))
             or not is_number(body.get("size_bytes")) or body["size_bytes"] < 0
             or not isinstance(body.get("sha256"), str) or len(body["sha256"]) != 64
-            or body.get("mime_type") != "video/mp4" or body.get("source") not in {"camera", "replay"}
+            or body.get("mime_type") != "video/mp4" or body.get("source") not in {"camera", "replay", "simulator"}
         ):
             raise HTTPException(422, "video metadata invalid")
         connection = connect()

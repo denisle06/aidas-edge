@@ -128,3 +128,18 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     applied_at TEXT NOT NULL
 );
 INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (1, strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+
+-- Edge live driver state, retained across offline trips/restarts.
+CREATE TABLE IF NOT EXISTS driver_monitor_state (
+    short_id TEXT PRIMARY KEY, source TEXT, state TEXT, score REAL,
+    state_since TEXT, updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS driver_fatigue_score_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, short_id TEXT, score REAL,
+    state TEXT, source TEXT, recorded_at TEXT
+);
+CREATE TABLE IF NOT EXISTS live_dms_outbox (
+    trip_uuid TEXT PRIMARY KEY REFERENCES trips(trip_uuid), revision INTEGER NOT NULL,
+    payload TEXT NOT NULL, acknowledged_revision INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT, updated_at TEXT NOT NULL
+);

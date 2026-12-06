@@ -81,7 +81,7 @@ ai:
 
 def test_onnx_provider_and_model_path_overrides_are_loaded(monkeypatch, tmp_path):
     config = write_config(tmp_path, f"data_dir: {tmp_path / 'runtime'}\n")
-    for name in ("AIDAS_BEHAVIOR_MODEL_PATH", "AIDAS_DROWSINESS_MODEL_PATH", "AIDAS_FACE_DETECTOR_MODEL_PATH", "AIDAS_AI_PROVIDER"):
+    for name in ("AIDAS_BEHAVIOR_MODEL_PATH", "AIDAS_DROWSINESS_MODEL_PATH", "AIDAS_FACE_DETECTOR_MODEL_PATH", "AIDAS_AI_PROVIDER", "AIDAS_INFERENCE_THREADS"):
         monkeypatch.delenv(name, raising=False)
     behavior = tmp_path / "custom-behavior.onnx"
     monkeypatch.setenv("AIDAS_BEHAVIOR_MODEL_PATH", str(behavior))

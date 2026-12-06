@@ -1,15 +1,22 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Button, Typography } from '@mui/material';
-import { getPage } from '../../api/client';
+import { Alert, Autocomplete, Button, Chip, TextField, Typography } from '@mui/material';
+import { getPage, startTrip, endTrip } from '../../api/client';
 import { useApiResource, isFreshTimestamp, resourceState } from '../../api/useApiResource';
 import type { AIStatus, AILog, CursorPage } from '../../api/contracts';
 import type { ConnectionState } from '../../realtime/RealtimeProvider';
 import { useRealtime } from '../../realtime/RealtimeProvider';
 import { cleanStatus, DataStateNotice, EmptyState, formatLocalTime, PageHeading, Panel, StatusPill } from '../../components/shared';
+import { BrowserCamera } from './BrowserCamera';
 
 export function AIPage({ connection }: { connection: ConnectionState }) {
+  const drivers = useApiResource<{short_id:string}[]>('ai-drivers','drivers');
+  const [selectedDriver,setSelectedDriver] = useState('');
+  const [tripError,setTripError] = useState('');
+  const [changingTrip,setChangingTrip] = useState(false);
   const statusResource = useApiResource<AIStatus>('ai-status', 'ai/status', 'ai-status');
-  const logsResource = useApiResource<CursorPage<AILog>>('ai-logs', 'ai/logs?limit=50');
+  const tripId = statusResource.data?.trip_uuid;
+  const eventsPath = `ai/events${tripId ? `?trip_uuid=${encodeURIComponent(tripId)}` : ''}`;
+  const logsResource = useApiResource<CursorPage<AILog>>(`ai-events-${tripId || ''}`, eventsPath);
   const { messages } = useRealtime();
   const [olderLogs, setOlderLogs] = useState<AILog[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -24,7 +31,11 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
     if (connection === 'connected' && statusResource.data?.camera_status === 'available') setCameraFailed(false);
   }, [connection, statusResource.data?.camera_status]);
 
-  const liveLogs = useMemo(() => messages.filter((message) => message.type === 'ai.log').map((message) => message.data as AILog), [messages]);
+  useEffect(() => {setOlderLogs([]);},[tripId]);
+  const liveLogs = useMemo(() => messages.filter((message) => message.type === 'ai.event').map((message) => message.data as {event_id:string;trip_uuid:string;ts:string;type:string;detail:string;severity:number;source:string}).filter((event) => event.trip_uuid === tripId && event.source === 'edge-dms').map((event) => ({
+    log_id:event.event_id,event_id:event.event_id,trip_uuid:event.trip_uuid,ts:event.ts,
+    message:event.detail || event.type,level:event.severity === 3 ? 'ERROR' : 'WARNING',source:event.source,
+  })), [messages,tripId]);
   const rows = useMemo(() => {
     const unique = new Map<string, AILog>();
     for (const row of [...(logsResource.data?.items ?? []), ...olderLogs, ...liveLogs]) if (row?.log_id) unique.set(row.log_id, row);
@@ -45,7 +56,7 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
     setLoadingOlder(true);
     setOlderError(null);
     try {
-      const page = await getPage<AILog>('ai/logs', nextCursor);
+      const page = await getPage<AILog>(eventsPath, nextCursor);
       setOlderLogs((current) => [...current, ...page.items]);
       setNextCursor(page.next_cursor);
     } catch (error) {
@@ -54,6 +65,15 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
   };
 
   const status = statusResource.data;
+  const changeTrip = async () => {
+    setChangingTrip(true); setTripError('');
+    try {
+      if (status?.trip_uuid) await endTrip(status.trip_uuid,crypto.randomUUID());
+      else await startTrip(selectedDriver || undefined);
+      await statusResource.refresh();
+    } catch (cause) {setTripError(cause instanceof Error ? cause.message : 'Trip update failed');}
+    finally {setChangingTrip(false);}
+  };
   const current = Boolean(status && isFreshTimestamp(status.updated_at, 5000) && connection === 'connected');
   const apiState = resourceState(statusResource, connection);
   const cameraAvailable = current && status?.camera_status === 'available' && !cameraFailed;
@@ -87,10 +107,24 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
     <PageHeading eyebrow="DRIVER MONITORING" title="AI camera & status" subtitle="Behavior detections and YuNet/EfficientNet drowsiness output from the local Edge device. Prototype models are not safety validated."
       action={<StatusPill label={current ? (status?.model_status === 'available' ? 'Both pipelines ready' : status?.model_status === 'partial' ? 'Partial model availability' : cleanStatus(status?.model_status)) : 'Status stale'} status={current ? (status?.model_status === 'available' ? 'available' : status?.model_status === 'partial' ? 'warning' : status?.model_status ?? 'unknown') : 'stale'} />} />
     <DataStateNotice state={apiState} error={statusResource.error?.message} compact onRetry={() => void statusResource.refresh()} />
+    <div className="monitor-toolbar">
+      <Autocomplete className="driver-picker" size="small" disableClearable options={['',...(drivers.data || []).map((driver) => driver.short_id)]}
+        value={status?.trip_uuid ? status.driver_id || '' : selectedDriver} disabled={Boolean(status?.trip_uuid) || changingTrip}
+        getOptionLabel={(option) => option || 'Configured driver'} onChange={(_,value) => setSelectedDriver(value)}
+        renderOption={(props,option) => {const {key,...attributes}=props; return <li key={key} {...attributes}><span className="driver-option-avatar">{option ? option.slice(0,2).toUpperCase() : 'D'}</span><span>{option || 'Configured driver'}</span></li>;}}
+        renderInput={(params) => <TextField {...params} label="Driver" helperText={status?.trip_uuid ? 'Linked to this trip' : 'Search and choose a driver'} />} />
+      <div className="monitor-risk"><span>{status?.fatigue_risk_source === 'simulator' ? 'Simulated fatigue risk' : 'Fatigue risk'}</span><strong>{status?.fatigue_risk_score == null ? '—' : status.fatigue_risk_score.toFixed(1)}<small> / 100</small></strong><Chip size="small" variant="outlined" label={status?.fatigue_risk_level || 'Awaiting inference'} /></div>
+      {status?.trip_uuid && status.recording?.trip_uuid === status.trip_uuid &&
+        <Chip size="small" label={`Recorder · ${current ? cleanStatus(status.recording.status) : 'Status stale'}`} title={status.recording.error || undefined} />}
+      <Button variant="contained" color={status?.trip_uuid ? 'error' : 'primary'} disabled={changingTrip} onClick={() => void changeTrip()}>{changingTrip ? 'Updating trip…' : status?.trip_uuid ? 'End trip' : 'Start trip'}</Button>
+    </div>
+    {tripError && <Typography color="error">{tripError}</Typography>}
+    {status?.live_sync?.last_error && <Alert severity="warning" className="live-sync-notice">{status.live_sync.last_error}</Alert>}
     <div className="ai-layout">
       <div className="ai-camera-column">
         <Panel title="Live camera" eyebrow="LOCAL PREVIEW" trailing={<span className="model-badge">{status?.model_name || 'YOLO26n'}{status?.model_version ? ` · ${status.model_version}` : ''}</span>} className="camera-panel">
-          <div className={`camera-view ${cameraAvailable ? 'has-camera' : ''}`}>
+          <BrowserCamera autoStart={Boolean(status && status.camera_source !== 'simulator')} detections={current ? [...(status?.behavior_detections || []),...(status?.drowsiness_detections || [])] : []} />
+          <div className={`camera-view ${cameraAvailable ? 'has-camera' : ''}`} style={{display:status?.camera_source === 'browser-camera' ? 'none' : undefined}}>
             {cameraAvailable ? <img src="/api/camera/stream" alt="Live camera preview with detections from the matching inference frame" onError={() => setCameraFailed(true)} />
               : <EmptyState title={cameraFailed ? 'Preview unavailable' : !current ? 'Camera status stale' : cleanStatus(status?.camera_status || 'Camera unavailable')} detail={cameraMessage} action={cameraFailed ? <Button variant="outlined" size="small" onClick={() => setCameraFailed(false)}>Retry preview</Button> : undefined} />}
             {cameraAvailable && <div className="camera-live-tag"><span /> LIVE</div>}

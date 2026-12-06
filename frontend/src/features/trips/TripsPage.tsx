@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Dialog, DialogActions, DialogContent, DialogTitle, Tab, Tabs, Typography } from '@mui/material';
+import { Alert, Autocomplete, Button, Dialog, DialogActions, DialogContent, DialogTitle, Tab, Tabs, TextField, Typography } from '@mui/material';
 import { endTrip, getPage, startTrip } from '../../api/client';
 import { useApiResource, resourceState } from '../../api/useApiResource';
 import type { ConnectionState } from '../../realtime/RealtimeProvider';
@@ -9,7 +9,9 @@ import { cleanStatus, DataStateNotice, EmptyState, formatBytes, formatDateTime, 
 
 type TripTab = 'overview' | 'route' | 'events' | 'video';
 
-export function TripsPage({ connection }: { connection: ConnectionState }) {
+export function TripsPage({ connection, onTripStarted }: { connection: ConnectionState; onTripStarted: () => void }) {
+  const drivers = useApiResource<{short_id:string}[]>('drivers','drivers');
+  const [driverId,setDriverId] = useState('');
   const currentResource = useApiResource<TripSummary | null>('current-trip', 'trips/current', 'current-trip');
   const historyResource = useApiResource<CursorPage<TripSummary>>('trip-history', 'trips?limit=50');
   const { messages } = useRealtime();
@@ -66,9 +68,8 @@ export function TripsPage({ connection }: { connection: ConnectionState }) {
   const beginTrip = async () => {
     setTripAction('start'); setActionError(null);
     try {
-      const started = await startTrip(currentResource.data?.driver_id || undefined);
-      setSelectedId(started.trip_uuid);
-      await Promise.all([currentResource.refresh(), historyResource.refresh()]);
+      await startTrip(driverId || undefined);
+      onTripStarted();
     } catch (error) {
       setActionError(error instanceof Error ? error.message : 'Could not start the trip.');
       await currentResource.refresh();
@@ -101,6 +102,10 @@ export function TripsPage({ connection }: { connection: ConnectionState }) {
 
   return <section className="trips-page page-layout" aria-label="Trips">
     <PageHeading eyebrow="TRIP MANAGEMENT" title="Trips & history" subtitle="Review one trip at a time. Controls apply only to the current trip." action={action} />
+    {canStart && <Autocomplete className="trip-driver-picker" size="small" disableClearable
+      options={['',...(drivers.data || []).map((driver) => driver.short_id)]} value={driverId}
+      getOptionLabel={(option) => option || 'Configured driver'} onChange={(_,value) => setDriverId(value)}
+      renderInput={(params) => <TextField {...params} label="Driver for this trip" placeholder="Search drivers" />} />}
     {actionError && <Alert severity="error" className="trip-action-error" onClose={() => setActionError(null)}>{actionError}</Alert>}
     {currentResource.error && <DataStateNotice state={resourceState(currentResource, connection)} error={currentResource.error.message} compact onRetry={() => void currentResource.refresh()} />}
     {connection !== 'connected' && <DataStateNotice state="stale" compact />}

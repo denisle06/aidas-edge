@@ -534,7 +534,7 @@ class Repository:
                 add_item("gps_sample", row["sample_id"], 0, payload)
                 include_time(row["ts"])
             for row in connection.execute(
-                "SELECT e.*,t.driver_id FROM events e JOIN trips t USING(trip_uuid) WHERE e.acked_at IS NULL ORDER BY e.ts,e.event_id"
+                "SELECT e.*,t.driver_id FROM events e JOIN trips t USING(trip_uuid) WHERE e.acked_at IS NULL AND e.finalized = 1 ORDER BY e.ts,e.event_id"
             ):
                 payload = {
                     "event_id": row["event_id"], "trip_uuid": row["trip_uuid"], "short_id": row["driver_id"],

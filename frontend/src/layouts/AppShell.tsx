@@ -1,5 +1,5 @@
 import { useEffect, useState, type PropsWithChildren } from 'react';
-import { Button, Typography } from '@mui/material';
+import { Button, Dialog, DialogActions, DialogContent, DialogTitle, Typography } from '@mui/material';
 import type { DashboardSnapshot, DriverStatus } from '../api/contracts';
 import type { ConnectionState, DriverAlert } from '../realtime/RealtimeProvider';
 import { cleanStatus, DriverAlertBanner, StatusPill } from '../components/shared';
@@ -20,6 +20,15 @@ function Clock() {
   return <span className="header-clock"><span>{new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(now)}</span><small>{new Intl.DateTimeFormat(undefined, { weekday: 'short', month: 'short', day: 'numeric' }).format(now)}</small></span>;
 }
 
+function FatigueAlert({ score, simulated, connected }: { score: number; simulated: boolean; connected: boolean }) {
+  const [acknowledged, setAcknowledged] = useState(false);
+  return <Dialog open={connected && !acknowledged} role="alertdialog" aria-labelledby="fatigue-alert-title" aria-describedby="fatigue-alert-message">
+    <DialogTitle id="fatigue-alert-title">{simulated ? 'Simulated high fatigue risk' : 'High fatigue risk'}</DialogTitle>
+    <DialogContent id="fatigue-alert-message">Edge fatigue risk is {score.toFixed(0)} / 100. Pull over when it is safe and take a break.</DialogContent>
+    <DialogActions><Button variant="contained" onClick={() => setAcknowledged(true)}>Acknowledge</Button></DialogActions>
+  </Dialog>;
+}
+
 export function AppShell({ children, path, onNavigate, connection, dashboard, alert }: PropsWithChildren<{
   path: AppRoute;
   onNavigate: (path: AppRoute) => void;
@@ -31,6 +40,9 @@ export function AppShell({ children, path, onNavigate, connection, dashboard, al
   const warning = alert?.action !== 'clear' && ['warning', 'dangerous'].includes(driverStatus);
   const connectionLabel = connection === 'connected' ? 'Edge connected' : connection === 'connecting' ? 'Connecting' : 'Reconnecting';
   return <div className="app-shell">
+    {dashboard?.trip_status === 'active' && dashboard.fatigue_risk_level === 'high' && dashboard.fatigue_risk_score != null &&
+      <FatigueAlert key={`${dashboard.trip_uuid}-${dashboard.fatigue_risk_source}`} score={dashboard.fatigue_risk_score}
+        simulated={dashboard.fatigue_risk_source === 'simulator'} connected={connection === 'connected'} />}
     <aside className="sidebar" aria-label="Main navigation">
       <div className="brand-mark"><span className="brand-symbol">A</span><span className="brand-name">AiDAS<strong>Edge</strong></span></div>
       <nav className="main-nav">

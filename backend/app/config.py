@@ -57,6 +57,7 @@ class Settings:
     sync_chunk_rows: int = 500
     sync_chunk_bytes: int = 1_048_576
     sync_poll_seconds: float = 5.0
+    simulation_events: bool = True
 
 
 def _resolve_path(value: str | Path, root: Path) -> Path:
@@ -103,7 +104,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     source_value: Any = os.getenv("AIDAS_CAMERA_SOURCE", camera.get("source", 0))
     if isinstance(source_value, str) and source_value.isdecimal():
         source_value = int(source_value)
-    elif isinstance(source_value, str) and not Path(source_value).is_absolute():
+    elif isinstance(source_value, str) and source_value != "simulator" and not Path(source_value).is_absolute():
         source_value = str(_resolve_path(source_value, root))
     legacy_device = os.getenv("AIDAS_AI_DEVICE", ai.get("device", "auto"))
     provider_fallback = legacy_device if "device" in ai or "AIDAS_AI_DEVICE" in os.environ else "cpu"
@@ -124,6 +125,9 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     sync_chunk_rows = int(os.getenv("AIDAS_SYNC_CHUNK_ROWS", sync.get("chunk_rows", 500)))
     sync_chunk_bytes = int(os.getenv("AIDAS_SYNC_CHUNK_BYTES", sync.get("chunk_bytes", 1_048_576)))
     sync_poll_seconds = float(os.getenv("AIDAS_SYNC_POLL_SECONDS", sync.get("poll_seconds", 5)))
+    simulated_events = os.getenv("AIDAS_SIMULATION_EVENTS", str(simulation.get("events", True))).lower()
+    if simulated_events not in {"true", "false", "1", "0"}:
+        raise ValueError("AIDAS_SIMULATION_EVENTS must be true or false")
     camera_width = int(camera.get("width", 640))
     camera_height = int(camera.get("height", 480))
     camera_fps = int(camera.get("fps", 30))
@@ -208,4 +212,5 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         sync_chunk_rows=sync_chunk_rows,
         sync_chunk_bytes=sync_chunk_bytes,
         sync_poll_seconds=sync_poll_seconds,
+        simulation_events=simulated_events in {"true", "1"},
     )

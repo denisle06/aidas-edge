@@ -53,9 +53,40 @@ class CameraManager:
         self._source_opened_at: float | None = None
         self._negotiated: dict[str, float | None] = {"width": None, "height": None, "fps": None}
         self._last_logged_unavailable_reason: str | None = None
+        self._browser_mode = False
 
-    @staticmethod
-    def _open_capture(source: int | str):
+    def enable_browser(self):
+        self.stop()
+        if self.worker_alive:
+            raise ValueError("Physical camera is still stopping; retry enabling browser camera")
+        self._browser_mode = True
+        self._stop.clear()
+        self._set_status("connecting")
+
+    def submit_browser_frame(self, pixels, jpeg):
+        if not self._browser_mode:
+            raise ValueError("Enable the browser camera before sending frames")
+        with self._condition:
+            self._sequence += 1
+            now = time.monotonic()
+            frame = Frame(self._sequence,datetime.now(timezone.utc),now,pixels,jpeg)
+            self._latest = frame
+            self._recent_frames.append(now)
+            self._negotiated = {"width":float(pixels.shape[1]),"height":float(pixels.shape[0]),"fps":20.0}
+            recording_queue = self._recording_queue
+            self._condition.notify_all()
+        self._set_status("available")
+        if recording_queue is not None:
+            try:
+                recording_queue.put_nowait(frame)
+            except queue.Full:
+                self._dropped_frames += 1
+        return frame.sequence
+
+    def _open_capture(self, source: int | str):
+        if source == "simulator":
+            from .synthetic_camera import SyntheticCapture
+            return SyntheticCapture(self.settings.camera_width, self.settings.camera_height, self.settings.camera_fps)
         cv2 = importlib.import_module("cv2")
         return cv2.VideoCapture(source)
 
@@ -135,7 +166,11 @@ class CameraManager:
         }
 
     def _source_kind(self) -> str:
+        if self._browser_mode:
+            return "browser-camera"
         source = self.settings.camera_source
+        if source == "simulator":
+            return "simulator"
         if isinstance(source, int) or (isinstance(source, str) and source.startswith("/dev/video")):
             return "camera"
         return "replay"

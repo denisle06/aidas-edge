@@ -31,8 +31,9 @@ function RoutedApp() {
 
   return <ThemeProvider theme={theme}><CssBaseline /><AppShell path={path} onNavigate={navigate} connection={connection} dashboard={dashboard.data} alert={alert}>
     {path === '/' && <DashboardPage resource={dashboard} connection={connection} />}
-    {path === '/ai' && <AIPage connection={connection} />}
-    {path === '/trips' && <TripsPage connection={connection} />}
+    {(path === '/ai' || dashboard.data?.trip_status === 'active') &&
+      <div style={{ display: path === '/ai' ? 'contents' : 'none' }}><AIPage connection={connection} /></div>}
+    {path === '/trips' && <TripsPage connection={connection} onTripStarted={() => navigate('/ai')} />}
     {path === '/sync' && <SyncPage connection={connection} />}
   </AppShell></ThemeProvider>;
 }

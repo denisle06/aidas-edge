@@ -19,6 +19,8 @@ class Database:
             event_columns = {row["name"] for row in connection.execute("PRAGMA table_info(events)")}
             if "class_name" not in event_columns:
                 connection.execute("ALTER TABLE events ADD COLUMN class_name TEXT")
+            if "finalized" not in event_columns:
+                connection.execute("ALTER TABLE events ADD COLUMN finalized INTEGER NOT NULL DEFAULT 1")
             connection.execute(
                 "INSERT OR IGNORE INTO schema_meta(version, applied_at) VALUES (3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))"
             )

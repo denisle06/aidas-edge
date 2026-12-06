@@ -97,6 +97,44 @@ async def test_cross_trip_manifest_acks_sources_and_streams_video_directly(monke
     assert transport.put_count == 2
 
 
+@pytest.mark.anyio
+async def test_all_simulated_driving_events_reach_platform_for_correct_driver(monkeypatch, tmp_path):
+    from app.services.telemetry.scenarios import ScenarioEvents, SCENARIOS
+
+    monkeypatch.setenv("AIDAS_TEST_DEVICE_KEY", "receiver-fixture-key")
+    database = Database(tmp_path / "edge.db", SCHEMA)
+    database.initialize()
+    repository = Repository(database)
+    trip_id = add_trip(repository, "D001")
+    with repository.database.transaction() as conn:
+        conn.execute('UPDATE trips SET distance_km=500 WHERE trip_uuid=?',(trip_id,))
+    generator = ScenarioEvents(repository, lambda *_: None)
+    for offset, _param, _subparam in SCENARIOS:
+        generator.process(trip_id, offset, TelemetryObservation(
+            datetime.now(timezone.utc), offset, 21, 105, 40, 90, "simulator",
+        ))
+    footage = tmp_path / "simulator.mp4"
+    footage.write_bytes(b"simulated-upload-bytes")
+    timestamp = utc_iso(datetime.now(timezone.utc))
+    repository.create_video_segment("video-simulated", trip_id, timestamp, str(footage), "simulator")
+    repository.finalize_video_segment(
+        "video-simulated", timestamp, str(footage), footage.stat().st_size,
+        hashlib.sha256(footage.read_bytes()).hexdigest(),
+    )
+    store = FakeObjectStore()
+    receiver = make_receiver(tmp_path / "receiver.db", store, allowed_drivers={"driver-D001"})
+    sync = SyncManager(manager_settings("http://receiver.test"), repository, httpx.ASGITransport(app=receiver))
+    batch_id = await sync.run_due_once(force=True)
+    assert repository.sync_batch(batch_id)["status"] == "completed"
+    with sqlite3.connect(tmp_path / "receiver.db") as remote:
+        records = [json.loads(row[0]) for row in remote.execute("SELECT payload FROM events")]
+    assert len(records) >= len(SCENARIOS)
+    assert {item["subparam"] for item in records} == {item[2] for item in SCENARIOS}
+    assert all(item["short_id"] == "driver-D001" and item["source"] == "simulator" for item in records)
+    assert list(store.objects.values()) == [footage.read_bytes()]
+    assert repository.sync_counts()[0] == 0
+
+
 class TimeoutAfterCommitTransport(httpx.AsyncBaseTransport):
     def __init__(self, app):
         self.inner = httpx.ASGITransport(app=app, raise_app_exceptions=False)

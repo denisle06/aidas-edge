@@ -10,11 +10,21 @@ export interface DashboardSnapshot {
   duration_seconds: number | null;
   distance_km: number | null;
   driver_status: DriverStatus;
+  fatigue_risk_score?: number | null;
+  fatigue_risk_level?: string;
+  fatigue_risk_source?: string;
   source: string | null;
   updated_at: string;
 }
 
 export interface AIStatus {
+  driver_id?: string | null;
+  trip_uuid?: string | null;
+  fatigue_risk_score?: number | null;
+  fatigue_risk_level?: string;
+  fatigue_risk_source?: string;
+  recording?: { status: string; trip_uuid: string | null; error: string | null };
+  live_sync?: { pending_trips:number; last_error:string|null };
   status: string;
   model_name: string | null;
   model_version: string | null;
@@ -44,6 +54,7 @@ export interface AIStatus {
   drowsiness_latency_ms: number | null;
   drowsiness_detections: Detection[];
   camera_status: string;
+  camera_source?: string;
   camera_unavailable_reason: string | null;
   camera_captured_fps: number | null;
   updated_at: string;

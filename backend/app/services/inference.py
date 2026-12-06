@@ -539,7 +539,7 @@ class InferenceEngine:
         total_latency = (time.perf_counter() - started) * 1000
         result = InferenceResult(
             frame_sequence=frame.sequence, timestamp=frame.captured_at, detections=detections,
-            latency_ms=total_latency, preview_jpeg=self._annotate(frame, detections),
+            latency_ms=total_latency, preview_jpeg=frame.jpeg if getattr(self._camera,'_browser_mode',False) else self._annotate(frame, detections),
             drowsiness_state=drowsiness_state, drowsiness_confidence=drowsiness_confidence,
             drowsiness_face_detected=face_detected, drowsiness_face_bbox=face_bbox,
             behavior_latency_ms=behavior_latency, drowsiness_latency_ms=drowsiness_latency,

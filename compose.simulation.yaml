@@ -1,0 +1,9 @@
+# Optional test mode: synthetic telemetry incidents and visibly labeled video.
+# docker compose -f compose.yaml -f compose.simulation.yaml up -d --build
+services:
+  aidas-edge:
+    environment:
+      AIDAS_TELEMETRY_MODE: simulator
+      AIDAS_SIMULATION_EVENTS: "true"
+      AIDAS_CAMERA_SOURCE: simulator
+      AIDAS_RECORDING_SEGMENT_SECONDS: "15"

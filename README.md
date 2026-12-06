@@ -21,21 +21,81 @@ S3-compatible endpoint are still required for two-machine/media acceptance.
 - `data/videos/` — recorded videos (ignored)
 - `docs/` — project specifications and implementation plan
 
-## Run the local backend
+## Quick start
 
-```bash
-cd ~/projects/aidas-edge
-python3 -m venv backend/.venv
-backend/.venv/bin/pip install -r backend/requirements.txt
-cp .env.example .env
-cd backend
-.venv/bin/python -m app
+Docker Compose is the simplest way to run the complete app. From the project
+root in PowerShell, Command Prompt, WSL or a Unix shell:
+
+```sh
+docker compose up --build -d
+docker compose logs -f aidas-edge
 ```
 
-The API listens on `127.0.0.1:8000`. Trip controls are `POST /api/trips/start`
-and `POST /api/trips/end`; the default simulator writes one GPS sample per second
-to `data/runtime/edge.db`. The synthetic route is explicitly labeled and is not
-a verified road route. Use `/docs` for the local API schema.
+Open [http://localhost:8000](http://localhost:8000). The app includes the React
+interface and local API. The API schema is at
+[http://localhost:8000/docs](http://localhost:8000/docs).
+Stop the service with `docker compose down`.
+
+Simulation is enabled by default. Start a trip from **Trips** to open **AI
+Monitor**, begin recording, and generate simulated GPS and driving incidents.
+With a simulated camera, Edge also creates labeled sample video. To run that
+camera mode in Compose, start the optional simulation configuration:
+
+```sh
+docker compose -f compose.yaml -f compose.simulation.yaml up --build -d
+```
+
+The simulator and its route are test data, not measured driving or verified road
+conditions.
+
+## Configuration
+
+Copy `.env.example` to `.env` to override defaults. Keep API keys and other
+credentials in the local `.env` file, not in source control. Main settings are
+in `config.yaml` and may be overridden with environment variables. For example,
+set `AIDAS_CAMERA_SOURCE=simulator` for labeled test video, or set
+`AIDAS_PLATFORM_BASE_URL` and `AIDAS_DEVICE_API_KEY` to configure Platform
+sync. With no Platform URL, data remains in the local SQLite database.
+
+Data is stored in `data/runtime/edge.db`; video recordings are stored in
+`data/videos/`. Local model weights belong in the ignored `models/` folder.
+Startup and simulated trips work without model weights. A real camera and
+inference require the camera hardware and the three model files described below.
+
+## Run the frontend during development
+
+Start the backend as described under [Run without Docker](#run-without-docker).
+In a second terminal, from the project root, use Node.js 22:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Vite serves the development UI at [http://localhost:5173](http://localhost:5173)
+and proxies API and WebSocket requests to Edge on port 8000.
+
+## Run without Docker
+
+Python 3.11 is recommended. Create a virtual environment from the project root:
+
+```sh
+python -m venv .venv
+```
+
+Activate it in PowerShell with ` .\.venv\Scripts\Activate.ps1`, in Command
+Prompt with ` .\.venv\Scripts\activate.bat`, or in a Unix shell with
+`source .venv/bin/activate`. Then install backend dependencies:
+
+```sh
+cd backend
+python -m pip install -r requirements.txt
+python -m app
+```
+
+The API binds to `127.0.0.1:8000`. For camera recording, install FFmpeg on the host and make
+the `ffmpeg` executable available on `PATH`.
 
 ## Configure camera, AI and recording
 
@@ -51,13 +111,86 @@ The local model package is kept in ignored `models/` and is mounted read-only by
 `scripts/start.sh`; ONNX weights are not copied into the image or committed.
 The behavior pipeline uses `models/B_best.onnx` (YOLO26n; phone, cigarette,
 drinking, eating, seatbelt). The drowsiness pipeline uses YuNet plus
-`drowsiness_efficientnet_b0.onnx` (eyes_open, eyes_closed, yawn). Missing model,
-missing face, camera loss, stale output, or no configured event policy keeps
-driver status Unknown. `ai.class_map` is empty by default: raw detections remain
-visible on AI Monitor but do not change driver status or persist trip events.
-Enable mappings only after owner-approved confidence/temporal validation; no
-`eyes_open`-to-Attentive rule is enabled. A detected seatbelt may be shown, but
-its absence is never inferred. Model outputs are prototypes, not a safety rating.
+`drowsiness_efficientnet_b0.onnx` (eyes_open, eyes_closed, yawn). These three
+weights are installed from the supplied model ZIP in the ignored `models/`
+directory. The unreliable night model is not enabled. Missing models or missing
+faces do not create fatigue events. Driver status becomes Unknown on stale
+inference, while the last stored risk score remains available.
+
+AI Monitor implements the agreed event and fatigue rules directly in Edge's
+`services/live_monitor.py` and `services/fatigue_score.py`. Closed eyes need confidence >= 0.65, yawns
+>= 0.60, and supported behaviour detections >= 0.40. A qualifying abnormal
+frame immediately writes an event. Consecutive frames extend one episode;
+they do not create one event per frame. Two matching drowsiness observations
+within three seconds confirm an awake/fatigued state change. As in the server,
+fatigued transitions add 12 risk points, awake periods recover 5 points every
+30 seconds, and risk stays within 0-100. `ai.class_map` is retained only for the
+legacy EventProcessor; it no longer gates AI Monitor events. The server's
+current behaviour policy includes positive seatbelt detections as behaviour
+events; absence of a seatbelt is never inferred.
+
+### Laptop or Rapoo camera and driver monitoring
+
+Start a trip from Trips after choosing its driver. The app redirects to AI
+Monitor, which requests browser camera access. You can also choose a driver and
+start/end a trip directly in AI Monitor. The selected driver is locked during
+the trip so observations cannot be assigned to a different driver by mistake.
+
+On Windows Docker Desktop, browser capture is used for the laptop/Rapoo camera:
+open `http://localhost:8000`, allow camera access, and choose the camera in AI
+Monitor. Continuous browser video is displayed locally; compressed frames are
+sent to Edge for the same ONNX pipelines, recorded with the current trip, and
+drawn with detection boxes. Camera access requires localhost or HTTPS. Physical
+device and replay-file capture code remains available for Jetson/Linux use.
+
+Browser frames now target 20 FPS with one upload in flight; AI overlays refresh
+up to 10 times per second. Actual ONNX throughput depends on CPU/GPU capacity.
+Two CPU inference threads are configured after comparing 1/2/4 threads on this
+laptop; run `scripts/benchmark_ai.py` in the container to compare another device.
+Browser overlays draw in SVG without re-encoding an annotated JPEG for each
+inference frame. Camera preview stays local and smooth independently of model
+speed. Driver/camera selectors support typing to filter options, and choosing a
+camera switches the active feed automatically.
+
+The **AI logs** panel shows the active driver's fatigue/behaviour events, using
+the same labels as the server's Drowsiness & Behaviour Detection event list.
+Diagnostic startup/model/camera logs remain at `/api/ai/logs`; event logs are
+at `/api/ai/events`. Edge keeps the live fatigue score, state and score history
+locally. During an active trip, a score above 40 opens a popup on the Edge UI.
+Acknowledge dismisses it for the current high-risk episode. A later rise above
+40 opens it again. The live outbox sends trip metadata and camera events to
+`POST /acquisition/ingest/dms`. The regular sync also delivers finalized
+events, GPS, trip metadata and video. Ending a trip makes the next sync due.
+
+### Start Edge and understand server compatibility
+
+Edge contains its own monitor and scoring code. It does not bundle the server,
+a server installer, or imported server service files. Start/rebuild Edge with:
+
+```powershell
+cd "C:\Users\Quoc Truomg\Desktop\aidas-edge"
+docker compose -f compose.yaml up -d --build --force-recreate
+```
+
+Keep `AIDAS_PLATFORM_BASE_URL` set to the server's reachable address in the Edge
+`.env`. Telemetry uses `/acquisition/ingest/batch`; live DMS uses
+`/acquisition/ingest/dms`; video uses `/acquisition/videos/prepare`, direct S3
+PUT, and `/acquisition/videos/complete`. The server supplies driver IDs at
+`/acquisition/drivers`. Failed live event uploads remain queued for retry.
+
+### Understand the metrics
+
+`GET /api/trips/<trip_uuid>/metrics` provides all eight driving event counts,
+their rates per 100 km, the server-equivalent weighted safety score/category,
+live driver Fatigue Risk Score, trip fatigue summary, yawns, distractions,
+eye-closure seconds, and PERCLOS. Trip fatigue summary is a separate server
+formula: `12*fatigue episodes + 6*yawns + 6*distractions + 40*PERCLOS`, clipped
+to 0-100. It does not include awake recovery. A safety score of 100 means the
+recorded driving events incur no penalties under that formula; it does not
+prove all hazards were measured. Very short trips can have high event rates.
+The supplied driver-facing models do not detect lane discipline, tailgating,
+or road collisions. Those event types come from the labeled simulator until
+corresponding real vehicle/road detectors are connected.
 
 Provider defaults to CPU (`ai.provider: cpu`). `AIDAS_AI_PROVIDER` accepts
 `cpu`, `auto`, `cuda`, or `tensorrt`. An explicitly selected provider must be the
@@ -95,6 +228,59 @@ images, or commit them. The model outputs and temporal event defaults are not
 safety-validated; no inference accuracy claim is made.
 
 ## Configure Platform sync
+
+### Test driving events and video for the AiDAS server
+
+Start the optional simulation configuration from the repository root:
+
+```bash
+docker compose -f compose.yaml -f compose.simulation.yaml up -d --build
+```
+
+This generates a moving, timestamped video labeled **SIMULATED VIDEO - NO REAL
+CAMERA** and uses the existing FFmpeg recording and direct S3 upload path. It
+does not show a real driver or prove AI detection accuracy. Video files are
+finalized every 15 seconds and on trip end. The server must have working S3
+settings, and its presigned upload endpoint must be reachable from Edge.
+
+Start a trip and leave it running for at least 46 seconds at the default
+one-second sampling interval. Between seconds 5 and 40 the moving simulator
+records one incident of each of the eight driving types, five seconds apart.
+Ending earlier includes only the incidents observed so far. Subsequent driving
+incidents follow trip-specific rates per 100 km. The server divides each count
+by the actual trip distance and applies its weighted thresholds. On a short
+demo drive, one incident of every type can saturate all penalties and yield 0.
+
+With the simulated camera, scripted yawns at seconds 9, 21, 33 and 45 raise
+the local demo risk to 48 and trigger the popup. Subsequent minutes include
+a yawn at 45 seconds and a distraction at 50 seconds, with awake recovery
+between yawns. The simulated score lasts for the trip and is isolated from
+the driver's measured history. All scripted incidents carry
+`source=simulator` and can be disabled with `AIDAS_SIMULATION_EVENTS=false`.
+
+The Edge API `GET /api/trips/<trip_uuid>/events` exposes these persisted events;
+`GET /api/trips/<trip_uuid>/videos` lists recorded segments. The sync worker
+sends those same event records, trip distance, GPS samples, and finalized
+videos to AiDAS. It does not transmit precomputed safety scores. On the server:
+
+| Server endpoint | Input from Edge used for its calculation |
+| --- | --- |
+| `/trips/<trip_uuid>` | Eight driving event types counted per trip; counts divided by distance in km and multiplied by 100 |
+| `/trip-safety/D001` | Per-trip event rates and the server's safety calculation |
+| `/average_score/D001` | The server's daily metric scores calculated from stored records |
+
+A safety score of 100 for an earlier trip with no driving events can be a
+calculated result. New simulation incidents will affect new trips after sync
+and server analytics processing. Radar dates, category/cluster displays, and
+aggregation behavior are server features; there is no cluster value in Edge's
+event-upload contract.
+
+For a physical camera, start the regular Compose configuration again with
+`--force-recreate` and configure `AIDAS_CAMERA_SOURCE` for the actual capture
+device or replay file. AI Monitor also supports browser capture for Windows
+Docker; no physical USB passthrough is required for that browser path.
+Physical camera access must also be provided to the container. No camera frames
+means no video recordings; starting a trip alone cannot produce camera footage.
 
 Set `sync.platform_base_url` (or `AIDAS_PLATFORM_BASE_URL`) and provide the
 device-bound API key through the configured `sync.api_key_env` (default
@@ -153,15 +339,34 @@ JetPack 6.2 is listed for NVIDIA PyTorch container 25.06 in the [official
 compatibility table](https://docs.nvidia.com/deeplearning/frameworks/install-pytorch-jetson-platform-release-notes/pytorch-jetson-rel.html);
 JetPack 6.2.1 identifies L4T 36.4.4 in the [official release notes](https://docs.nvidia.com/jetson/jetpack/release-notes/index.html).
 
-## Run backend verification
+## Tests
 
-```bash
-cd backend
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest tests -q
+The frontend test uses Node.js 22. From the project root:
+
+```sh
+cd frontend
+npm ci
+npm test
+npm run build
 ```
 
-The tests use temporary databases and directories. The AI-1 x86 Docker verification, recorded in the backend implementation plan, loaded the local ONNX weights from a read-only model mount and exercised inference on synthetic replay input. It does not establish model accuracy, real-driver behavior, road safety, physical-camera performance, or Jetson/TensorRT compatibility; those remain unverified and require approved validation data and target hardware.
+The backend suite tests the API, simulation, storage, events, and recording.
+It uses OpenCV, FFmpeg, and other platform dependencies from the x86 Docker
+image. Build the image first, then run pytest against the checkout:
+
+```sh
+docker compose build aidas-edge
+docker run --rm --entrypoint sh -v "$PWD:/workspace" -w /workspace \
+  -e AIDAS_CONFIG=/workspace/config.yaml \
+  -e AIDAS_DATA_DIR=/tmp/aidas-edge-test-data \
+  aidas-edge:local -c "python -m pip install -r backend/requirements-dev.txt && python -m pytest -q backend/tests"
+```
+
+In PowerShell, replace the volume argument with
+`-v "$((Get-Location).Path):/workspace"`.
+Tests use temporary databases. They do not establish model accuracy,
+real-driver behavior, road safety, physical-camera performance, or
+Jetson/TensorRT compatibility.
 
 BE-2 checkpoint: **47 backend tests passed**; the `linux/amd64` image built and ran
 healthy. The replay trip produced three playable segments that remained available

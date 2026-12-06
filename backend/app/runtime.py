@@ -12,11 +12,13 @@ from typing import Any
 from .config import Settings
 from .runtime_lock import RuntimeLock
 from .services.camera import CameraManager
-from .services.events import EventProcessor
+from .services.live_monitor import LiveDriverMonitor
+from .services.live_sync import LiveSync
 from .services.inference import InferenceEngine, InferenceResult
 from .services.recorder import VideoRecorder
 from .services.sync import SyncManager
 from .services.telemetry.simulator import Route, SimulatorSource
+from .services.telemetry.scenarios import ScenarioEvents
 from .services.telemetry.source import parse_utc, utc_iso, validate_observation
 from .services.trips import TripManager
 from .storage.database import Database
@@ -47,14 +49,8 @@ class Runtime:
             on_result=self._on_inference_result,
             on_log=lambda level, message: self._store_ai_log(level, message, source="edge-dms"),
         )
-        self.events = EventProcessor(
-            repository=self.repository,
-            class_map=settings.model_class_map,
-            stale_timeout_seconds=settings.ai_stale_timeout_seconds,
-            model_name="YOLO26n",
-            model_version=settings.ai_model_version,
-            publish=self.publish_message,
-        )
+        self.events = LiveDriverMonitor(self.repository, self.publish_message)
+        self.live_sync = LiveSync(settings,self.repository)
         self.recorder = VideoRecorder(
             settings,
             self.camera,
@@ -66,12 +62,14 @@ class Runtime:
         self.route: Route | None = None
         self.simulator_task: asyncio.Task | None = None
         self.telemetry_source: SimulatorSource | None = None
+        self.scenarios = ScenarioEvents(self.repository, self.publish_message)
 
     def start(self) -> None:
         self.lock.acquire()
         try:
             self.database.initialize()
             self.repository.recover_active_trips()
+            self.events.recover()
             self.recorder.recover_open_segments()
             if self.settings.telemetry_mode == "simulator":
                 self.route = Route.load(self.settings.route_file)
@@ -81,6 +79,7 @@ class Runtime:
 
     async def run(self) -> None:
         self.sync.start()
+        self.live_sync.task = asyncio.create_task(self.live_sync.run(),name="live-dms-sync")
         self.inference.initialize()
         self.camera.start()
         self.inference.start(self.camera)
@@ -89,6 +88,12 @@ class Runtime:
 
     async def stop(self) -> None:
         try:
+            if self.live_sync.task:
+                self.live_sync.task.cancel()
+                try:
+                    await self.live_sync.task
+                except asyncio.CancelledError:
+                    pass
             await self.sync.stop()
             trip = self.repository.current_trip()
             if trip and trip["status"] in {"active", "finalizing"}:
@@ -166,13 +171,25 @@ class Runtime:
                 self.events.finish_trip(trip_uuid, cutoff, interrupted=False)
             await self._wait_for_recorder()
             finalized = self.trips.mark_finalized(trip_uuid)
+            self.events.queue_trip(finalized)
+            if self.settings.platform_base_url:
+                self.repository.set_next_sync_at(utc_iso(datetime.now(timezone.utc)))
             self.publish_message("trip.changed", finalized)
             return finalized
+
+    def driver_snapshot(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        driver = self.events.snapshot(now)
+        if self.camera.status()["source"] == "simulator":
+            driver.update(self.scenarios.fatigue_snapshot(driver["trip_uuid"], now))
+        else:
+            driver["fatigue_risk_source"] = "edge-dms"
+        return driver
 
     def ai_status(self) -> dict[str, Any]:
         inference = self.inference.status()
         camera = self.camera.status()
-        driver = self.events.snapshot()
+        driver = self.driver_snapshot()
         return {
             **inference,
             **driver,
@@ -182,6 +199,8 @@ class Runtime:
             "camera_source": camera["source"],
             "camera_captured_fps": camera["captured_fps"],
             "camera_recording_dropped_frames": camera["recording_dropped_frames"],
+            "live_sync":self.live_sync.status(),
+            "recording": self.recorder.status(),
             "source": "edge-dms",
         }
 
@@ -211,6 +230,8 @@ class Runtime:
 
     def _on_inference_result(self, result: InferenceResult) -> None:
         with self._event_lock:
+            if self.camera.status()["source"] == "simulator":
+                return  # Synthetic frames never become real driver detections.
             trip = self.repository.current_trip()
             trip_uuid = trip["trip_uuid"] if trip and trip["status"] == "active" else None
             self.events.process(result, trip_uuid)
@@ -241,12 +262,17 @@ class Runtime:
                 continue
             try:
                 validate_observation(observation)
-                self.repository.record_sample(
+                persisted = self.repository.record_sample(
                     str(uuid.uuid4()),
                     active_trip_uuid,
                     observation,
                     self.trips.elapsed_seconds(trip),
                     self.settings.stale_timeout_seconds,
                 )
+                if persisted and self.settings.simulation_events and trip["source"] == "simulator":
+                    self.scenarios.process(
+                        active_trip_uuid, self.trips.elapsed_seconds(trip), observation,
+                        include_health=self.camera.status()["source"] == "simulator",
+                    )
             except Exception:
                 logger.exception("Simulator sample was not persisted")

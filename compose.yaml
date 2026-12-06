@@ -1,0 +1,20 @@
+services:
+  aidas-edge:
+    build:
+      context: .
+      dockerfile: Dockerfile.x86
+    image: aidas-edge:local
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    ports:
+      - "127.0.0.1:${AIDAS_PORT:-8000}:8000"
+    environment:
+      AIDAS_CONTAINER: "1"
+      AIDAS_HOST: 0.0.0.0
+      AIDAS_DATA_DIR: /data
+    volumes:
+      - ./data/runtime:/data
+      - ./data/videos:/data/videos
+      - ./models:/models:ro

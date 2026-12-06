@@ -1,0 +1,7 @@
+services:
+  aidas-edge:
+    platform: linux/arm64
+    build:
+      dockerfile: Dockerfile.jetson
+    image: aidas-edge:jetson
+    runtime: nvidia

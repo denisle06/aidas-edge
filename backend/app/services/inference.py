@@ -23,7 +23,7 @@ IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
 EYE_CROP_SIZE = 64
 EYE_CROP_SIDE_FRACTION = 0.6  # square side as a fraction of the inter-eye distance
-EYE_CLOSED_THRESHOLD = 0.5
+EYE_CLOSED_THRESHOLD = 0.87  # chosen on validation: lowest with every dataset's false-closed <= 5%
 EYE_STATE_MODEL_NAME = "MobileNetV3-S eye"
 
 
@@ -511,7 +511,8 @@ class InferenceEngine:
             self._eye_state = _PipelineState(status="error", reason=reason)
             self._log("ERROR", f"Eye-state model stopped, using the face classifier: {reason}")
             return None
-        state, confidence = decide_eye_state(closed)
+        threshold = float(getattr(self.settings, "eye_closed_threshold", EYE_CLOSED_THRESHOLD))
+        state, confidence = decide_eye_state(closed, threshold)
         class_id = DROWSINESS_CLASSES.index(state)
         detections = [
             Detection(

@@ -659,7 +659,7 @@ def _eye_engine(tmp_path, eye_session=None, face_logits=(4.0, 0.0, 0.0), faces=N
     settings = SimpleNamespace(
         model_path=None, model_class_map={}, ai_model_version=None,
         behavior_model_path=behavior, drowsiness_model_path=drowsiness,
-        face_detector_model_path=yunet, eye_state_model_path=eye, inference_provider="cpu",
+        face_detector_model_path=yunet, eye_state_model_path=eye, eye_closed_threshold=0.5, inference_provider="cpu",
         inference_threads=1, behavior_confidence_threshold=0.25, behavior_nms_iou_threshold=0.7,
         yunet_score_threshold=0.6, camera_width=640, camera_height=480,
         ai_stale_timeout_seconds=2, data_dir=tmp_path / "runtime",
@@ -752,7 +752,33 @@ def test_eye_preprocessing_is_gray_copied_to_three_imagenet_channels():
     ((0.1, 0.2), "eyes_open", 0.85),
 ])
 def test_eye_decision_uses_mean_closed_probability_of_both_eyes(closed, state, confidence):
-    assert inference.decide_eye_state(closed) == (state, pytest.approx(confidence))
+    assert inference.decide_eye_state(closed, 0.5) == (state, pytest.approx(confidence))
+
+
+def test_eye_closed_threshold_is_configurable(tmp_path):
+    # mean p(closed) 0.8: closed at 0.5, open at the default 0.87
+    engine, _ = _eye_engine(tmp_path, FakeEyeSession(closed=(0.9, 0.7)))
+    engine.settings.eye_closed_threshold = 0.87
+    result = engine.process(Frame(8, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+    assert result is not None and result.drowsiness_state == "eyes_open"
+    assert result.drowsiness_confidence == pytest.approx(0.2)
+    assert [d.class_name for d in result.detections if d.pipeline == "drowsiness"] == ["eyes_open", "eyes_open"]
+    engine.settings.eye_closed_threshold = 0.5
+    result = engine.process(Frame(9, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+    assert result is not None and result.drowsiness_state == "eyes_closed"
+
+
+def test_eye_closed_threshold_setting_reads_config_and_env(tmp_path, monkeypatch):
+    from app.config import load_settings
+    config = tmp_path / "config.yaml"
+    config.write_text("ai:\n  eye_closed_threshold: 0.7\n", encoding="utf-8")
+    monkeypatch.delenv("AIDAS_EYE_CLOSED_THRESHOLD", raising=False)
+    assert load_settings(config).eye_closed_threshold == pytest.approx(0.7)
+    monkeypatch.setenv("AIDAS_EYE_CLOSED_THRESHOLD", "0.9")
+    assert load_settings(config).eye_closed_threshold == pytest.approx(0.9)
+    monkeypatch.setenv("AIDAS_EYE_CLOSED_THRESHOLD", "1.5")
+    with pytest.raises(ValueError):
+        load_settings(config)
 
 
 def test_eye_model_sets_state_and_emits_one_box_per_eye(tmp_path):

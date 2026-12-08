@@ -43,6 +43,7 @@ class Settings:
     behavior_confidence_threshold: float = 0.25
     behavior_nms_iou_threshold: float = 0.7
     yunet_score_threshold: float = 0.6
+    eye_closed_threshold: float = 0.87
     camera_reconnect_seconds: float = 1.0
     camera_loop_file: bool = False
     camera_preview_fps: float = 10.0
@@ -117,6 +118,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     behavior_confidence = float(os.getenv("AIDAS_BEHAVIOR_CONFIDENCE_THRESHOLD", ai.get("behavior_confidence_threshold", 0.25)))
     behavior_iou = float(os.getenv("AIDAS_BEHAVIOR_NMS_IOU_THRESHOLD", ai.get("behavior_nms_iou_threshold", 0.7)))
     yunet_threshold = float(os.getenv("AIDAS_YUNET_SCORE_THRESHOLD", ai.get("yunet_score_threshold", 0.6)))
+    eye_closed_threshold = float(os.getenv("AIDAS_EYE_CLOSED_THRESHOLD", ai.get("eye_closed_threshold", 0.87)))
     preview_fps = float(os.getenv("AIDAS_CAMERA_PREVIEW_FPS", camera.get("preview_fps", 10)))
     camera_reconnect = float(os.getenv("AIDAS_CAMERA_RECONNECT_SECONDS", camera.get("reconnect_seconds", 1)))
     recording_segment = int(os.getenv("AIDAS_RECORDING_SEGMENT_SECONDS", recording.get("segment_seconds", 60)))
@@ -147,7 +149,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         provider not in {"cpu", "auto", "cuda", "tensorrt"}
         or legacy_device not in {"auto", "cpu", "cuda"}
         or not 1 <= inference_threads <= 32
-        or not all(math.isfinite(value) and 0 <= value <= 1 for value in (behavior_confidence, behavior_iou, yunet_threshold))
+        or not all(math.isfinite(value) and 0 <= value <= 1 for value in (behavior_confidence, behavior_iou, yunet_threshold, eye_closed_threshold))
         or not all(math.isfinite(value) and value > 0 for value in (preview_fps, camera_reconnect, ai_stale_timeout))
         or preview_fps > 15
         or recording_segment < 1
@@ -202,6 +204,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         behavior_confidence_threshold=behavior_confidence,
         behavior_nms_iou_threshold=behavior_iou,
         yunet_score_threshold=yunet_threshold,
+        eye_closed_threshold=eye_closed_threshold,
         camera_reconnect_seconds=camera_reconnect,
         camera_loop_file=loop_value.lower() in {"true", "1"},
         camera_preview_fps=preview_fps,

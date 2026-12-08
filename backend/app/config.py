@@ -37,6 +37,7 @@ class Settings:
     behavior_model_path: Path | None = None
     drowsiness_model_path: Path | None = None
     face_detector_model_path: Path | None = None
+    eye_state_model_path: Path | None = None
     inference_provider: str = "cpu"
     inference_threads: int = 1
     behavior_confidence_threshold: float = 0.25
@@ -100,6 +101,9 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     )
     face_model_value = os.getenv(
         "AIDAS_FACE_DETECTOR_MODEL_PATH", ai.get("face_detector_model_path", "models/face_detector/face_detection_yunet_2023mar.onnx"),
+    )
+    eye_state_model_value = os.getenv(
+        "AIDAS_EYE_STATE_MODEL_PATH", ai.get("eye_state_model_path", "models/eye_state/eye_state_mobilenetv3s.onnx"),
     )
     source_value: Any = os.getenv("AIDAS_CAMERA_SOURCE", camera.get("source", 0))
     if isinstance(source_value, str) and source_value.isdecimal():
@@ -192,6 +196,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
         behavior_model_path=_resolve_path(behavior_model_value, root) if behavior_model_value else None,
         drowsiness_model_path=_resolve_path(drowsiness_model_value, root) if drowsiness_model_value else None,
         face_detector_model_path=_resolve_path(face_model_value, root) if face_model_value else None,
+        eye_state_model_path=_resolve_path(eye_state_model_value, root) if eye_state_model_value else None,
         inference_provider=provider,
         inference_threads=inference_threads,
         behavior_confidence_threshold=behavior_confidence,

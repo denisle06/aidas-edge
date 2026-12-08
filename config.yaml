@@ -36,6 +36,8 @@ ai:
   behavior_model_path: models/B_best.onnx
   drowsiness_model_path: models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx
   face_detector_model_path: models/face_detector/face_detection_yunet_2023mar.onnx
+  # Eye-crop open/closed classifier; if missing, the face classifier decides eye state.
+  eye_state_model_path: models/eye_state/eye_state_mobilenetv3s.onnx
   provider: cpu
   inference_threads: 2
   behavior_confidence_threshold: 0.25

@@ -592,3 +592,253 @@ def test_behavior_runtime_error_fail_stops_only_affected_pipeline(tmp_path):
     assert status["behavior_model_status"] == "error"
     assert status["drowsiness_model_status"] == "available"
     assert status["model_status"] == "partial"
+
+
+# ---------------------------------------------------------------------------
+# Eye-crop open/closed classifier
+# ---------------------------------------------------------------------------
+
+def _yunet_row(right_eye, left_eye, box=(50, 30, 150, 150), score=0.95):
+    x, y, w, h = box
+    return np.array([
+        x, y, w, h, *right_eye, *left_eye,
+        (right_eye[0] + left_eye[0]) / 2, (right_eye[1] + left_eye[1]) / 2 + 20,
+        right_eye[0] + 5, right_eye[1] + 45, left_eye[0] - 5, left_eye[1] + 45, score,
+    ], dtype=np.float32)
+
+
+class FakeEyeSession:
+    """Eye-state session: p(closed) per crop chosen by the test; records the input batch."""
+
+    def __init__(self, closed=(0.9, 0.8), shape=("batch", 3, 64, 64), outputs=("batch", 2), fail=False):
+        self._inputs = [SimpleNamespace(name="input", shape=list(shape), type="tensor(float)")]
+        self._outputs = [SimpleNamespace(name="logits", shape=list(outputs), type="tensor(float)")]
+        self.closed = closed
+        self.fail = fail
+        self.batches: list[Any] = []
+
+    def get_inputs(self):
+        return self._inputs
+
+    def get_outputs(self):
+        return self._outputs
+
+    def get_providers(self):
+        return ["CPUExecutionProvider"]
+
+    def run(self, _names, inputs):
+        batch = next(iter(inputs.values()))
+        self.batches.append(batch)
+        if self.fail and len(self.batches) > 1:  # warm-up succeeds, runtime fails
+            raise RuntimeError("synthetic eye-session failure")
+        p = np.resize(np.asarray(self.closed, dtype=np.float64), batch.shape[0])
+        p = np.clip(p, 1e-6, 1 - 1e-6)
+        return [np.stack([np.zeros_like(p), np.log(p / (1 - p))], axis=1).astype(np.float32)]
+
+
+class FaceLogitsSession(FakeSession):
+    def __init__(self, path, logits):
+        super().__init__(path)
+        self.logits = logits
+
+    def run(self, names, inputs):
+        if self.path.name == "B_best.onnx":
+            return super().run(names, inputs)
+        return [np.array([self.logits], dtype=np.float32)]
+
+
+def _eye_engine(tmp_path, eye_session=None, face_logits=(4.0, 0.0, 0.0), faces=None, eye_file=True):
+    behavior = tmp_path / "B_best.onnx"
+    drowsiness = tmp_path / "drowsiness_efficientnet_b0.onnx"
+    yunet = tmp_path / "face_detection_yunet_2023mar.onnx"
+    eye = tmp_path / "eye_state_mobilenetv3s.onnx"
+    for path in (behavior, drowsiness, yunet):
+        path.write_bytes(b"synthetic test placeholder")
+    if eye_file:
+        eye.write_bytes(b"synthetic test placeholder")
+    settings = SimpleNamespace(
+        model_path=None, model_class_map={}, ai_model_version=None,
+        behavior_model_path=behavior, drowsiness_model_path=drowsiness,
+        face_detector_model_path=yunet, eye_state_model_path=eye, inference_provider="cpu",
+        inference_threads=1, behavior_confidence_threshold=0.25, behavior_nms_iou_threshold=0.7,
+        yunet_score_threshold=0.6, camera_width=640, camera_height=480,
+        ai_stale_timeout_seconds=2, data_dir=tmp_path / "runtime",
+    )
+    eye_session = eye_session or FakeEyeSession()
+
+    def factory(path, _providers, _cache, _threads):
+        if path.name == eye.name:
+            return eye_session
+        return FaceLogitsSession(path, list(face_logits))
+
+    if faces is None:
+        faces = np.array([_yunet_row((100, 80), (160, 80))])
+    engine = InferenceEngine(
+        settings, session_factory=factory,
+        face_detector_factory=lambda *_args: FakeFaceDetector(faces),
+    )
+    engine.initialize()
+    return engine, eye_session
+
+
+def test_eye_crops_level_face_geometry_order_and_mirror():
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    frame[78:83, 98:103] = 200    # right-eye blob (image left)
+    frame[78:83, 158:163] = 90    # left-eye blob (image right)
+    frame[79:82, 168:171] = 255   # marker on the outer side of the left eye
+    crops, boxes = inference.eye_crops(frame, _yunet_row((100, 80), (160, 80)))
+
+    assert [crop.shape for crop in crops] == [(64, 64), (64, 64)]
+    assert [crop.dtype for crop in crops] == [np.uint8, np.uint8]
+    assert crops[0][32, 32] == 200 and crops[1][32, 32] == 90  # right eye first, then left
+    marker_x = np.flatnonzero((crops[1] > 240).any(axis=0))
+    assert marker_x.size and marker_x.mean() < 32  # outer side of the left eye is mirrored to the crop's left
+    # side = 0.6 x inter-eye distance (60 px) = 36 px, centred on each eye, axis-aligned when level
+    assert boxes[0] == pytest.approx([82, 62, 118, 98])
+    assert boxes[1] == pytest.approx([142, 62, 178, 98])
+    assert boxes[0][2] <= boxes[1][0]  # right eye box lies left of the left eye box in the image
+
+
+def test_eye_crop_rotation_levels_eye_line_and_box_bounds_the_rotated_square():
+    frame = np.zeros((240, 320), dtype=np.uint8)
+    right, left = (100.0, 100.0), (160.0, 130.0)  # tilted head
+    frame[95:106, 95:106] = 200
+    crops, boxes = inference.eye_crops(frame, _yunet_row(right, left))
+
+    assert crops[0][32, 32] == 200
+    distance = float(np.hypot(60, 30))
+    side = 0.6 * distance
+    angle = np.arctan2(30, 60)
+    extent = side * (abs(np.cos(angle)) + abs(np.sin(angle)))  # axis-aligned bound of a rotated square
+    for box, centre in zip(boxes, (right, left)):
+        assert box[2] - box[0] == pytest.approx(extent, rel=1e-4)
+        assert box[3] - box[1] == pytest.approx(extent, rel=1e-4)
+        assert (box[0] + box[2]) / 2 == pytest.approx(centre[0])
+        assert (box[1] + box[3]) / 2 == pytest.approx(centre[1])
+    # the eye line is level in the crop: a line drawn between the eyes stays on the crop's middle row
+    line = np.zeros((240, 320), dtype=np.uint8)
+    cv2 = pytest.importorskip("cv2")
+    cv2.line(line, (100, 100), (160, 130), 255, 1)
+    crop_line, _ = inference.eye_crops(line, _yunet_row(right, left))
+    rows = np.nonzero(crop_line[0][:, 40:] > 64)[0]
+    assert rows.size and abs(rows.mean() - 31.5) < 2
+
+
+def test_eye_boxes_are_clamped_to_the_frame():
+    frame = np.zeros((120, 160, 3), dtype=np.uint8)
+    _crops, boxes = inference.eye_crops(frame, _yunet_row((4, 3), (150, 118), box=(0, 0, 160, 120)))
+    for x1, y1, x2, y2 in boxes:
+        assert 0 <= x1 <= x2 <= 160
+        assert 0 <= y1 <= y2 <= 120
+
+
+def test_eye_crops_reject_degenerate_landmarks():
+    with pytest.raises(ValueError):
+        inference.eye_crops(np.zeros((50, 50), dtype=np.uint8), _yunet_row((20, 20), (20, 20)))
+
+
+def test_eye_preprocessing_is_gray_copied_to_three_imagenet_channels():
+    crop = np.full((64, 64), 128, dtype=np.uint8)
+    tensor = inference.preprocess_eye_crops([crop, crop])
+    assert tensor.shape == (2, 3, 64, 64) and tensor.dtype == np.float32
+    expected = (128 / 255 - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225])
+    np.testing.assert_allclose(tensor[1, :, 10, 10], expected, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize(("closed", "state", "confidence"), [
+    ((0.9, 0.7), "eyes_closed", 0.8),
+    ((0.6, 0.4), "eyes_closed", 0.5),   # mean exactly at threshold counts as closed
+    ((0.9, 0.05), "eyes_open", 0.525),  # one closed eye alone is not enough
+    ((0.1, 0.2), "eyes_open", 0.85),
+])
+def test_eye_decision_uses_mean_closed_probability_of_both_eyes(closed, state, confidence):
+    assert inference.decide_eye_state(closed) == (state, pytest.approx(confidence))
+
+
+def test_eye_model_sets_state_and_emits_one_box_per_eye(tmp_path):
+    engine, eye_session = _eye_engine(tmp_path, FakeEyeSession(closed=(0.9, 0.7)), face_logits=(4.0, 0.0, 0.0))
+    status = engine.status()
+    assert status["eye_state_model_status"] == "available"
+    result = engine.process(Frame(1, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+
+    assert result is not None
+    assert result.drowsiness_state == "eyes_closed"  # face classifier said eyes_open; eye model wins
+    assert result.drowsiness_confidence == pytest.approx(0.8)
+    assert result.drowsiness_face_bbox == pytest.approx([50, 30, 200, 180])
+    eyes = [d for d in result.detections if d.pipeline == "drowsiness"]
+    assert [d.class_name for d in eyes] == ["eyes_closed", "eyes_closed"]
+    assert [d.confidence for d in eyes] == pytest.approx([0.9, 0.7])
+    assert eyes[0].bbox == pytest.approx([82, 62, 118, 98])
+    assert eyes[1].bbox == pytest.approx([142, 62, 178, 98])
+    assert eye_session.batches[-1].shape == (2, 3, 64, 64)  # both eyes in one batch
+    assert len(engine.status()["drowsiness_detections"]) == 2
+
+
+def test_face_classifier_yawn_overrides_eye_model_with_one_face_box(tmp_path):
+    engine, eye_session = _eye_engine(tmp_path, face_logits=(0.0, 0.0, 5.0))
+    runs_before = len(eye_session.batches)
+    result = engine.process(Frame(2, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+
+    assert result is not None and result.drowsiness_state == "yawn"
+    eyes = [d for d in result.detections if d.pipeline == "drowsiness"]
+    assert len(eyes) == 1 and eyes[0].class_name == "yawn"
+    assert eyes[0].bbox == pytest.approx([50, 30, 200, 180])
+    assert len(eye_session.batches) == runs_before
+
+
+def test_missing_eye_model_keeps_face_classifier_behaviour(tmp_path):
+    engine, _ = _eye_engine(tmp_path, face_logits=(0.0, 4.0, 0.0), eye_file=False)
+    assert engine.status()["eye_state_model_status"] == "missing"
+    result = engine.process(Frame(3, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+
+    assert result is not None and result.drowsiness_state == "eyes_closed"
+    eyes = [d for d in result.detections if d.pipeline == "drowsiness"]
+    assert len(eyes) == 1 and eyes[0].model_name == "EfficientNet-B0"
+    assert eyes[0].bbox == pytest.approx([50, 30, 200, 180])
+
+
+def test_eye_model_contract_mismatch_falls_back_to_face_classifier(tmp_path):
+    engine, _ = _eye_engine(tmp_path, FakeEyeSession(shape=("batch", 3, 224, 224)), face_logits=(4.0, 0.0, 0.0))
+    status = engine.status()
+    assert status["eye_state_model_status"] == "error"
+    assert status["eye_state_unavailable_reason"] == "eye_state_input_contract_mismatch"
+    assert status["drowsiness_model_status"] == "available"
+    result = engine.process(Frame(4, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+    assert result is not None and result.drowsiness_state == "eyes_open"
+
+
+def test_eye_runtime_failure_falls_back_without_stopping_drowsiness(tmp_path):
+    engine, _ = _eye_engine(tmp_path, FakeEyeSession(fail=True), face_logits=(4.0, 0.0, 0.0))
+    result = engine.process(Frame(5, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+
+    assert result is not None and result.drowsiness_state == "eyes_open"
+    status = engine.status()
+    assert status["eye_state_model_status"] == "error"
+    assert status["drowsiness_model_status"] == "available"
+
+
+def test_face_without_landmarks_falls_back_to_face_classifier(tmp_path):
+    faces = np.array([[50, 30, 50, 50, 0.95]], dtype=np.float32)
+    engine, _ = _eye_engine(tmp_path, face_logits=(0.0, 4.0, 0.0), faces=faces)
+    result = engine.process(Frame(6, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+    assert result is not None and result.drowsiness_state == "eyes_closed"
+    assert len([d for d in result.detections if d.pipeline == "drowsiness"]) == 1
+
+
+def test_server_overlay_draws_two_small_eye_boxes():
+    cv2 = pytest.importorskip("cv2")
+    pixels = np.zeros((480, 640, 3), dtype=np.uint8)
+    frame = Frame(7, datetime.now(timezone.utc), 1.0, pixels)
+    eyes = [
+        inference.Detection(1, "eyes_closed", 0.9, [282, 202, 318, 238], "drowsiness", inference.EYE_STATE_MODEL_NAME),
+        inference.Detection(1, "eyes_closed", 0.8, [342, 202, 378, 238], "drowsiness", inference.EYE_STATE_MODEL_NAME),
+    ]
+    jpeg = InferenceEngine._annotate(frame, eyes)
+    assert jpeg is not None
+    image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    drawn = image.max(axis=2) > 60
+    for x1, y1, x2, y2 in ([282, 202, 318, 238], [342, 202, 378, 238]):
+        assert drawn[y1, (x1 + x2) // 2] and drawn[y2, (x1 + x2) // 2]  # box edges
+        assert not drawn[(y1 + y2) // 2, (x1 + x2) // 2]               # eye itself not covered
+    assert drawn[190:200, 282:330].any()   # first label above the first box
+    assert drawn[242:256, 342:390].any()   # second label below the second box

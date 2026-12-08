@@ -2,6 +2,25 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Autocomplete, Button, Chip, TextField } from '@mui/material';
 import type { Detection } from '../../api/contracts';
 
+// Eye-state detections are one small box per eye (pipeline "drowsiness", class eyes_open/eyes_closed).
+const isEyeBox = (d: Detection) => d.pipeline === 'drowsiness' && (d.class_name === 'eyes_open' || d.class_name === 'eyes_closed');
+
+// Short labels for the small eye boxes ("closed 92%"); the second eye's label goes below its box so the
+// two labels never overlap. Face/behavior boxes keep the full label above the box.
+export function overlayLabel(d: Detection, eyeIndex: number, frameHeight: number) {
+  const pct = `${(100 * d.confidence).toFixed(0)}%`;
+  if (isEyeBox(d)) {
+    const below = eyeIndex % 2 === 1;
+    return {
+      text: `${d.class_name === 'eyes_closed' ? 'closed' : 'open'} ${pct}`,
+      color: d.class_name === 'eyes_closed' ? '#ff5c5c' : '#47ff88',
+      size: 12,
+      y: below ? Math.min(frameHeight - 2, d.bbox[3] + 13) : Math.max(12, d.bbox[1] - 3),
+    };
+  }
+  return { text: `${d.class_name} ${pct}`, color: '#47ff88', size: 16, y: Math.max(16, d.bbox[1] - 4) };
+}
+
 export function BrowserCamera({ detections, autoStart }: { detections: Detection[]; autoStart:boolean }) {
   const video = useRef<HTMLVideoElement>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -78,10 +97,13 @@ export function BrowserCamera({ detections, autoStart }: { detections: Detection
     <div style={{position:'relative',background:'#111',minHeight:200}}>
       <video ref={video} autoPlay muted playsInline style={{display:'block',width:'100%'}} />
       {active && <svg viewBox={`0 0 ${width} ${height}`} style={{position:'absolute',inset:0,width:'100%',height:'100%',pointerEvents:'none'}}>
-        {detections.map((d,index) => <g key={index}>
-          <rect x={d.bbox[0]} y={d.bbox[1]} width={Math.max(0,d.bbox[2]-d.bbox[0])} height={Math.max(0,d.bbox[3]-d.bbox[1])} fill="none" stroke="#47ff88" strokeWidth={2}/>
-          <text x={d.bbox[0]} y={Math.max(16,d.bbox[1]-4)} fill="#47ff88" fontSize={16}>{d.class_name} {(100*d.confidence).toFixed(0)}%</text>
-        </g>)}
+        {detections.map((d,index) => {
+          const label = overlayLabel(d, detections.slice(0,index).filter(isEyeBox).length, height);
+          return <g key={index}>
+            <rect x={d.bbox[0]} y={d.bbox[1]} width={Math.max(0,d.bbox[2]-d.bbox[0])} height={Math.max(0,d.bbox[3]-d.bbox[1])} fill="none" stroke={label.color} strokeWidth={2}/>
+            <text x={d.bbox[0]} y={label.y} fill={label.color} fontSize={label.size} stroke="#111" strokeWidth={3} paintOrder="stroke">{label.text}</text>
+          </g>;
+        })}
       </svg>}
     </div>
   </>;

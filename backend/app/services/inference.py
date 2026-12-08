@@ -21,6 +21,10 @@ DROWSINESS_CLASSES = ("eyes_open", "eyes_closed", "yawn")
 YUNET_MARGIN = (0.001, 0.008, 0.027, 0.006)  # left, top, right, bottom
 IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
+EYE_CROP_SIZE = 64
+EYE_CROP_SIDE_FRACTION = 0.6  # square side as a fraction of the inter-eye distance
+EYE_CLOSED_THRESHOLD = 0.5
+EYE_STATE_MODEL_NAME = "MobileNetV3-S eye"
 
 
 class ModelContractError(ValueError):
@@ -187,6 +191,98 @@ def preprocess_drowsiness_face(crop: Any) -> Any:
     return np.ascontiguousarray(normalized.transpose(2, 0, 1)[None])
 
 
+def eye_crop_transforms(
+    face_row: Any, size: int = EYE_CROP_SIZE, side_fraction: float = EYE_CROP_SIDE_FRACTION,
+) -> list[tuple[Any, Any]]:
+    """Affine maps (frame -> size x size crop) and frame-space square corners for (right eye, left eye).
+
+    YuNet row: x, y, w, h, right eye (4,5), left eye (6,7), ... The face is rotated about the eye
+    midpoint so the eye line is level; each crop is a square of side ``side_fraction`` x the
+    inter-eye distance centred on the eye; the left eye is mirrored horizontally.
+    """
+    np = importlib.import_module("numpy")
+    row = np.asarray(face_row, dtype=np.float64).reshape(-1)
+    if row.shape[0] < 8 or not np.isfinite(row[4:8]).all():
+        raise ValueError("face row must contain finite YuNet eye landmarks")
+    right, left = row[4:6], row[6:8]
+    distance = float(np.hypot(*(left - right)))
+    if distance < 2.0:
+        raise ValueError("eye landmarks are too close together")
+    angle = math.atan2(float(left[1] - right[1]), float(left[0] - right[0]))
+    cos, sin = math.cos(-angle), math.sin(-angle)
+    rotation = np.array([[cos, -sin], [sin, cos]])
+    middle = (right + left) / 2.0
+    side = side_fraction * distance
+    scale = size / side
+    half = side / 2.0
+    square = np.array([[-half, -half], [half, -half], [half, half], [-half, half]])
+    transforms = []
+    for eye, mirror in ((right, False), (left, True)):
+        centre = rotation @ (eye - middle)
+        affine = np.zeros((2, 3))
+        affine[:, :2] = scale * rotation
+        affine[:, 2] = scale * (-(rotation @ middle) - centre) + size / 2.0
+        if mirror:
+            affine[0, :] = -affine[0, :]
+            affine[0, 2] += size
+        corners = (rotation.T @ (square + centre).T).T + middle
+        transforms.append((affine, corners))
+    return transforms
+
+
+def eye_crops(frame: Any, face_row: Any, size: int = EYE_CROP_SIZE) -> tuple[list[Any], list[list[float]]]:
+    """Grayscale eye crops (right eye, mirrored left eye) and their [x1, y1, x2, y2] frame boxes.
+
+    Each box is the axis-aligned bound of that eye's (possibly rotated) crop square, clipped to the frame.
+    """
+    np = importlib.import_module("numpy")
+    cv2 = importlib.import_module("cv2")
+    if getattr(frame, "ndim", None) not in (2, 3) or frame.shape[0] < 1 or frame.shape[1] < 1:
+        raise ValueError("eye crop input must be a non-empty image")
+    gray = frame if frame.ndim == 2 else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    height, width = gray.shape[:2]
+    crops: list[Any] = []
+    boxes: list[list[float]] = []
+    for affine, corners in eye_crop_transforms(face_row, size):
+        crops.append(cv2.warpAffine(
+            gray, affine, (size, size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+        ))
+        x1, y1 = corners.min(axis=0)
+        x2, y2 = corners.max(axis=0)
+        boxes.append([
+            float(np.clip(x1, 0, width)), float(np.clip(y1, 0, height)),
+            float(np.clip(x2, 0, width)), float(np.clip(y2, 0, height)),
+        ])
+    return crops, boxes
+
+
+def preprocess_eye_crops(crops: list[Any]) -> Any:
+    """Gray 64x64 crops -> float32 [N,3,64,64]: /255, gray copied to 3 channels, ImageNet norm."""
+    np = importlib.import_module("numpy")
+    stack = np.stack([np.asarray(crop, dtype=np.float32) / 255.0 for crop in crops])[..., None].repeat(3, axis=-1)
+    normalized = (stack - np.asarray(IMAGE_MEAN, dtype=np.float32)) / np.asarray(IMAGE_STD, dtype=np.float32)
+    return np.ascontiguousarray(normalized.transpose(0, 3, 1, 2), dtype=np.float32)
+
+
+def eye_closed_probabilities(logits: Any) -> Any:
+    """Softmax p(closed) per row of [N,2] logits (0=open, 1=closed)."""
+    np = importlib.import_module("numpy")
+    values = np.asarray(logits, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 2 or not np.isfinite(values).all():
+        raise ModelContractError(f"eye_state_runtime_output_contract_mismatch:{values.shape}")
+    shifted = values - values.max(axis=1, keepdims=True)
+    exp = np.exp(shifted)
+    return exp[:, 1] / exp.sum(axis=1)
+
+
+def decide_eye_state(closed_probabilities: Any, threshold: float = EYE_CLOSED_THRESHOLD) -> tuple[str, float]:
+    """Mean closed probability of both eyes >= threshold -> eyes_closed, else eyes_open."""
+    mean_closed = float(sum(float(value) for value in closed_probabilities) / len(closed_probabilities))
+    if mean_closed >= threshold:
+        return "eyes_closed", mean_closed
+    return "eyes_open", 1.0 - mean_closed
+
+
 def _provider_plan(preference: str, available: list[str], cache_path: Path) -> list[Any]:
     available_set = set(available)
     cpu = "CPUExecutionProvider"
@@ -272,6 +368,7 @@ class InferenceEngine:
         self.on_log = on_log
         self._behavior = _PipelineState()
         self._drowsiness = _PipelineState()
+        self._eye_state = _PipelineState()
         self._face_detector: Any = None
         self._latest: InferenceResult | None = None
         self._lock = threading.Lock()
@@ -359,6 +456,72 @@ class InferenceEngine:
             raise ModelContractError("drowsiness_output_contract_mismatch")
         return inputs[0].name, outputs[0].name
 
+    @staticmethod
+    def _validate_eye_state_session(session: Any) -> tuple[str, str]:
+        inputs, outputs = session.get_inputs(), session.get_outputs()
+        if len(inputs) != 1 or inputs[0].name != "input" or not _shape_matches(inputs[0].shape, ("batch", 3, EYE_CROP_SIZE, EYE_CROP_SIZE)):
+            raise ModelContractError("eye_state_input_contract_mismatch")
+        if len(outputs) != 1 or outputs[0].name != "logits" or not _shape_matches(outputs[0].shape, ("batch", 2)):
+            raise ModelContractError("eye_state_output_contract_mismatch")
+        return inputs[0].name, outputs[0].name
+
+    def _configure_eye_state(self) -> None:
+        """Optional eye-crop classifier; when unavailable the face classifier decides eye state."""
+        path = getattr(self.settings, "eye_state_model_path", None)
+        if path is None:
+            self._eye_state = _PipelineState(reason="model_weights_not_configured")
+            return
+        path = Path(path)
+        if not path.is_file():
+            self._eye_state = _PipelineState(status="missing", reason="eye_state_weights_missing")
+            self._log("WARNING", "Eye-state model missing; using the face classifier for eye state")
+            return
+        try:
+            session, providers = self._new_session(path)
+            input_name, output_name = self._validate_eye_state_session(session)
+            np = importlib.import_module("numpy")
+            session.run([output_name], {input_name: np.zeros((2, 3, EYE_CROP_SIZE, EYE_CROP_SIZE), dtype=np.float32)})
+            self._eye_state = _PipelineState(
+                status="available", reason=None, provider=self._session_provider(session, providers),
+                session=session, input_name=input_name, output_name=output_name,
+            )
+            self._log("INFO", f"Eye-state ONNX ready ({EYE_STATE_MODEL_NAME}, {self._eye_state.provider})")
+        except Exception as error:
+            reason = str(error) if isinstance(error, (ModelContractError, ExecutionProviderUnavailable)) else f"model_load_failed:{type(error).__name__}"
+            self._eye_state = _PipelineState(status="error", reason=reason)
+            self._log("ERROR", f"Eye-state model unavailable, using the face classifier: {reason}")
+
+    def _run_eye_state(self, frame: Any, face: Any) -> tuple[str, float, list[Detection]] | None:
+        """Eye-crop decision and one detection per eye, or None to fall back to the face classifier."""
+        if self._eye_state.session is None or len(face) < 8:
+            return None
+        try:
+            crops, boxes = eye_crops(frame, face)
+        except ValueError:
+            return None  # degenerate landmarks: let the face classifier decide this frame
+        try:
+            logits = self._eye_state.session.run(
+                [self._eye_state.output_name], {self._eye_state.input_name: preprocess_eye_crops(crops)},
+            )[0]
+            closed = eye_closed_probabilities(logits)
+            if closed.shape[0] != 2:
+                raise ModelContractError(f"eye_state_runtime_output_contract_mismatch:{closed.shape}")
+        except Exception as error:
+            reason = str(error) if isinstance(error, ModelContractError) else f"inference_failed:{type(error).__name__}"
+            self._eye_state = _PipelineState(status="error", reason=reason)
+            self._log("ERROR", f"Eye-state model stopped, using the face classifier: {reason}")
+            return None
+        state, confidence = decide_eye_state(closed)
+        class_id = DROWSINESS_CLASSES.index(state)
+        detections = [
+            Detection(
+                class_id, state, float(p_closed if state == "eyes_closed" else 1.0 - p_closed), box,
+                "drowsiness", EYE_STATE_MODEL_NAME,
+            )
+            for p_closed, box in zip(closed, boxes)
+        ]
+        return state, confidence, detections
+
     def _configure_behavior(self) -> None:
         path = getattr(self.settings, "behavior_model_path", None)
         if path is None:
@@ -426,6 +589,7 @@ class InferenceEngine:
             )
             self._warmup_ms["drowsiness"] = (time.perf_counter() - started) * 1000
             self._log("INFO", f"Drowsiness ONNX ready (YuNet + EfficientNet-B0, {self._drowsiness.provider})")
+            self._configure_eye_state()
         except Exception as error:
             reason = str(error) if isinstance(error, (ModelContractError, ExecutionProviderUnavailable)) else f"model_load_failed:{type(error).__name__}"
             self._face_detector = None
@@ -524,10 +688,16 @@ class InferenceEngine:
                     class_id = int(probabilities.argmax())
                     drowsiness_state = DROWSINESS_CLASSES[class_id]
                     drowsiness_confidence = float(probabilities[class_id])
-                    detections.append(Detection(
-                        class_id, drowsiness_state, drowsiness_confidence, face_bbox,
-                        "drowsiness", "EfficientNet-B0",
-                    ))
+                    eye_result = None if drowsiness_state == "yawn" else self._run_eye_state(frame.pixels, face)
+                    if eye_result is None:
+                        # Yawn (face classifier) or no eye model: one face-box detection as before.
+                        detections.append(Detection(
+                            class_id, drowsiness_state, drowsiness_confidence, face_bbox,
+                            "drowsiness", "EfficientNet-B0",
+                        ))
+                    else:
+                        drowsiness_state, drowsiness_confidence, eye_detections = eye_result
+                        detections.extend(eye_detections)
                     with self._lock:
                         self._drowsiness_calls.append(time.monotonic())
                 drowsiness_latency = (time.perf_counter() - pipeline_started) * 1000
@@ -615,10 +785,19 @@ class InferenceEngine:
         try:
             cv2 = importlib.import_module("cv2")
             image = frame.pixels.copy()
+            height = image.shape[0]
+            eye_index = 0
             for detection in detections:
                 x1, y1, x2, y2 = (int(round(value)) for value in detection.bbox)
                 color = (255, 180, 0) if detection.pipeline == "drowsiness" else (0, 190, 255)
                 cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+                if detection.model_name == EYE_STATE_MODEL_NAME:
+                    # Small per-eye boxes: short label; second eye's label below its box so labels never overlap.
+                    text = f"{'closed' if detection.class_name == 'eyes_closed' else 'open'} {detection.confidence:.2f}"
+                    origin = (x1, min(height - 3, y2 + 14)) if eye_index % 2 else (x1, max(12, y1 - 4))
+                    eye_index += 1
+                    cv2.putText(image, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.4, color, 1)
+                    continue
                 cv2.putText(
                     image, f"{detection.class_name} {detection.confidence:.2f}",
                     (x1, max(18, y1 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1,
@@ -690,6 +869,10 @@ class InferenceEngine:
             "behavior_latency_ms": sum(behavior_latencies) / len(behavior_latencies) if behavior_latencies else None,
             "behavior_detections": behavior_detections,
             "drowsiness_model_name": "EfficientNet-B0",
+            "eye_state_model_name": EYE_STATE_MODEL_NAME,
+            "eye_state_model_status": self._eye_state.status,
+            "eye_state_unavailable_reason": self._eye_state.reason,
+            "eye_state_provider": self._eye_state.provider,
             "face_detector_name": "YuNet",
             "drowsiness_model_status": self._drowsiness.status,
             "drowsiness_unavailable_reason": self._drowsiness.reason,

@@ -1,0 +1,12 @@
+# Eye-state training scripts (scripts/eyestate). Versions match the environment the shipped results came from.
+# torch/torchvision were the CUDA 12.8 builds; for GPU install them first with:
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+# then `pip install -r scripts/eyestate/requirements.txt`. Without a GPU the plain PyPI wheels work (slower).
+torch==2.11.0
+torchvision==0.26.0
+numpy==2.5.4
+pandas==3.1.2
+opencv-python==5.1.0.95
+onnx==1.23.2
+onnxruntime==1.32.0
+gdown==6.5.2

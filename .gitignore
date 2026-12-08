@@ -1,4 +1,5 @@
 .venv/
+.venv*/
 venv/
 __pycache__/
 *.py[cod]
@@ -17,10 +18,37 @@ build/
 data/runtime/
 data/videos/*
 !data/videos/.gitkeep
-models/*
-!models/.gitkeep
 *.log
 logs/
 tmp/
 temp/
 
+
+# Model weights and exports: never commit (training data licences forbid redistribution)
+models/**
+!models/**/
+!models/**/.gitkeep
+!models/**/README*
+*.onnx
+*.pt
+*.pth
+*.ckpt
+*.engine
+*.trt
+
+# Datasets, crops and training outputs
+/data/*
+!/data/videos/
+!/data/videos/.gitkeep
+datasets/
+crops/
+out/
+scripts/eyestate/data/
+scripts/eyestate/out/
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z

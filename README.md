@@ -18,6 +18,7 @@ S3-compatible endpoint are still required for two-machine/media acceptance.
 - `frontend/` — React and Vite client
 - `backend/` — Python service and tests
 - `models/` — local AI model weights (ignored)
+- `scripts/eyestate/` — eye-state model training scripts (see the training tutorial below)
 - `data/videos/` — recorded videos (ignored)
 - `docs/` — project specifications and implementation plan
 
@@ -111,7 +112,9 @@ The local model package is kept in ignored `models/` and is mounted read-only by
 `scripts/start.sh`; ONNX weights are not copied into the image or committed.
 The behavior pipeline uses `models/B_best.onnx` (YOLO26n; phone, cigarette,
 drinking, eating, seatbelt). The drowsiness pipeline uses YuNet plus
-`drowsiness_efficientnet_b0.onnx` (eyes_open, eyes_closed, yawn). These three
+`drowsiness_efficientnet_b0.onnx` (eyes_open, eyes_closed, yawn). When
+`models/eye_state/eye_state_mobilenetv3s.onnx` is present, eye state comes from
+the eye-crop classifier instead (see the training tutorial below). These three
 weights are installed from the supplied model ZIP in the ignored `models/`
 directory. The unreliable night model is not enabled. Missing models or missing
 faces do not create fatigue events. Driver status becomes Unknown on stale
@@ -226,6 +229,174 @@ was uploader-declared and not independently verified. Use these artifacts only
 within those stated terms. Do not redistribute them, include them in container
 images, or commit them. The model outputs and temporal event defaults are not
 safety-validated; no inference accuracy claim is made.
+
+## Eye-state model (eye-crop classifier): training tutorial
+
+### Why the model changed
+
+The original drowsiness classifier (`drowsiness_efficientnet_b0.onnx`) looks at
+the whole face. On faces it had not seen it learned head pose rather than eye
+state: on the Closed Eyes in the Wild (CEW) test faces it called **0.8%** of
+closed-eye faces closed. Edge now crops each eye using the YuNet eye landmarks
+and classifies the crops with a small MobileNetV3-Small model. The face
+classifier still decides yawns, and it decides eye state whenever the eye model
+is missing or fails.
+
+The code is in `scripts/eyestate/`. The datasets and the trained weights are
+**not** in this repository; see [Why the weights are not published](#why-the-weights-are-not-published).
+
+### Requirements
+
+- Python 3.11 or newer, and Bash (Git Bash on Windows) for `run_all.sh`
+- An NVIDIA GPU is optional. Training took about 17 minutes on an RTX 5060 Ti and is much slower on a CPU.
+- About 10 GB of free disk (the downloads were 4.2 GB, plus the crops).
+- The YuNet face detector at `models/face_detector/face_detection_yunet_2023mar.onnx`
+  (part of the model package). The old face classifier at
+  `models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx` is needed only for the
+  old-versus-new comparison in `evaluate.py`.
+
+```sh
+python -m venv .venv-eyestate
+. .venv-eyestate/bin/activate          # Windows: .venv-eyestate\Scripts\activate
+# GPU (CUDA 12.8) builds of torch first; skip this line for CPU
+pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+pip install -r scripts/eyestate/requirements.txt
+```
+
+### Datasets
+
+The datasets are **not redistributed in this repository**. `download.py` fetches
+each one from its official source, and you must accept its terms yourself.
+
+| Dataset | Official source | Licence / terms |
+|---|---|---|
+| MRL Eye Dataset | <http://mrl.cs.vsb.cz/eyedataset> | No licence stated. Cite Fusek, R. "Pupil localization using geodesic distance", ISVC 2018. |
+| RT-BENE | Zenodo record [3685316](https://zenodo.org/records/3685316) | CC BY-NC-SA 4.0 (non-commercial, share-alike). Cite Cortacero et al., ICCVW 2019. |
+| CEW (Closed Eyes in the Wild) | [NUAA download page](https://parnec.nuaa.edu.cn/_upload/tpl/02/db/731/template731/pages/xtan/ClosedEyeDatabases.html) | Research use only; no redistribution. Cite Song et al., Pattern Recognition 2014. |
+
+How `download.py` gets them: MRL is one ZIP from the MRL server; RT-BENE files
+are listed through the Zenodo API and each file's size is checked; CEW's Google
+Drive links are read from the NUAA page and fetched with `gdown`. Downloads
+resume, and failed files are retried. A log is written to
+`<data_dir>/download_log_*.json`.
+
+### Step by step
+
+The scripts take positional arguments. Run them from the repository root. Each
+writes into the folders you give it; `scripts/eyestate/data/` and
+`scripts/eyestate/out/` are ignored by git.
+
+```sh
+DATA=scripts/eyestate/data
+OUT=scripts/eyestate/out
+YUNET=models/face_detector/face_detection_yunet_2023mar.onnx
+OLD=models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx
+
+# 1. Download (all three, or name some: mrl rtbene cew)
+python -I scripts/eyestate/download.py $DATA
+
+# 2. Prep: 64x64 grayscale eye crops + splits.csv
+python -I scripts/eyestate/prep.py $DATA $OUT $YUNET
+
+# 3. Train MobileNetV3-Small (ImageNet weights, 2 classes: 0 = open, 1 = closed)
+python -I scripts/eyestate/train.py $OUT 25          # 25 = epochs (default)
+
+# 4. Export to ONNX and check it against PyTorch
+python -I scripts/eyestate/export.py $OUT
+
+# 5. Pick the threshold on the validation split only
+python -I scripts/eyestate/sweep_val.py $OUT $OLD $YUNET
+
+# 6. Score the test split (default threshold 0.5) and compare with the old model
+python -I scripts/eyestate/evaluate.py $OUT $OLD $YUNET
+
+# 7. Score the test split once at the threshold you chose
+python -I scripts/eyestate/eval_threshold.py $OUT $OLD $YUNET 0.70
+```
+
+What each step does:
+
+- **prep** runs YuNet on the CEW faces, crops each eye from its landmarks and
+  resizes it to 64x64 grayscale. MRL and RT-BENE images are already eye crops.
+  Splits keep people apart: MRL holds out 6 subjects for validation and 5 for
+  test, and RT-BENE uses its own held-out fold 3 as test plus 20% of the other
+  subjects for validation. CEW has no subject IDs, so faces are split 70/10/20
+  at random. CEW faces are also put into pitch bins (up, level, down).
+- **train** uses a batch of 128 and seed 0. It reads `splits.csv` and writes
+  `eye_state_mobilenetv3s.pt` and `train_log.json`.
+- **export** writes `eye_state_mobilenetv3s.onnx` with opset 17. Input `input`
+  is `[N,3,64,64]` float32: the gray crop repeated on 3 channels, scaled to 0-1
+  and normalised with ImageNet mean and std. Output `logits` is `[N,2]`; Edge
+  applies softmax and uses index 1 as p(closed).
+- **sweep_val** tries thresholds from 0.50 to 0.95 on validation only and writes
+  `threshold_sweep_val.md`. Its rule picks the lowest threshold with every
+  dataset's false-closed rate at or below 5% (0.87 on our run). We chose 0.70
+  instead, because 0.87 lost too much closed-eye recall on RT-BENE (78%), and the
+  app's rule of two readings within three seconds absorbs single false alarms.
+- **evaluate** and **eval_threshold** score the test split. Score the test split
+  once; do not tune on it.
+
+Or run everything in one go (uses the same defaults; override with `PY`, `DATA`,
+`OUT`, `YUNET`, `OLD`, `EPOCHS`, `THRESHOLD`):
+
+```sh
+bash scripts/eyestate/run_all.sh
+PY=.venv-eyestate/Scripts/python THRESHOLD=0.70 bash scripts/eyestate/run_all.sh
+```
+
+### Deploy the model
+
+1. Copy `scripts/eyestate/out/eye_state_mobilenetv3s.onnx` to
+   `models/eye_state/eye_state_mobilenetv3s.onnx`, or point
+   `ai.eye_state_model_path` in `config.yaml` (or `AIDAS_EYE_STATE_MODEL_PATH`)
+   at your file.
+2. Set the decision threshold with `ai.eye_closed_threshold` or
+   `AIDAS_EYE_CLOSED_THRESHOLD` (default `0.70`). Eyes are closed when the mean
+   p(closed) of both eyes is at or above it.
+3. Restart Edge. `/api/ai/status` reports `eye_state_model_status`. If the file is
+   missing or fails its input/output check, Edge logs why and falls back to the
+   face classifier, so nothing else breaks.
+
+AI Monitor draws one box per eye, labelled open or closed, in both the MJPEG
+stream and the browser camera overlay.
+
+### Results at threshold 0.70
+
+Test splits, scored once. CEW is decided per face (mean of both eyes); MRL and
+RT-BENE per eye. "False-closed" is the share of open eyes called closed.
+
+| Model | Dataset | Slice | Closed recall | n closed | False-closed | n open |
+|---|---|---|---|---|---|---|
+| new | MRL | all | 99.1% | 4330 | 1.8% | 4889 |
+| new | RT-BENE | all | 93.5% | 3388 | **5.4%** | 60694 |
+| new | CEW | all | 97.2% | 253 | 1.7% | 239 |
+| new | CEW | pitch up | 99.0% | 99 | 0.0% | 65 |
+| new | CEW | pitch level | 96.4% | 84 | 2.5% | 80 |
+| new | CEW | pitch down | 95.7% | 70 | 2.1% | 94 |
+| old (face classifier) | CEW | all | 0.8% | 253 | 0.0% | 239 |
+
+| Check | Value | Pass |
+|---|---|---|
+| Worst dataset closed recall >= 85% | 93.5% | Pass |
+| CEW worst pitch bin closed recall >= 85% | 95.7% | Pass |
+| Gap between pitch down and level <= 10 points | 0.7 points | Pass |
+| False-closed <= 5% on every dataset | 5.4% (RT-BENE) | **Fail** |
+| Share of model attention on the central eye region >= 60% | 78.9% | Pass |
+
+Known gap: on RT-BENE, 5.4% of open eyes are called closed, above the 5% target.
+RT-BENE is low-resolution webcam footage with many half-closed and glancing-down
+frames. In the app, a fatigue change needs two matching readings within three
+seconds, which should absorb most single false alarms, but this has not been
+measured on real driving video.
+
+### Why the weights are not published
+
+The model is trained on MRL (no licence stated), RT-BENE (CC BY-NC-SA 4.0,
+non-commercial) and CEW (research use only, no redistribution). Weights trained
+on them cannot be safely redistributed, so no `.onnx` or `.pt` file is attached
+to this repository or its releases. Reproduce the model with the scripts above.
+`.gitignore` blocks weights, archives and dataset folders so they are not
+committed by accident.
 
 ## Configure Platform sync
 

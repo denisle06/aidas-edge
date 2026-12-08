@@ -756,7 +756,7 @@ def test_eye_decision_uses_mean_closed_probability_of_both_eyes(closed, state, c
 
 
 def test_eye_closed_threshold_is_configurable(tmp_path):
-    # mean p(closed) 0.8: closed at 0.5, open at the default 0.87
+    # mean p(closed) 0.8: open at 0.87, closed at 0.5
     engine, _ = _eye_engine(tmp_path, FakeEyeSession(closed=(0.9, 0.7)))
     engine.settings.eye_closed_threshold = 0.87
     result = engine.process(Frame(8, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
@@ -868,3 +868,14 @@ def test_server_overlay_draws_two_small_eye_boxes():
         assert not drawn[(y1 + y2) // 2, (x1 + x2) // 2]               # eye itself not covered
     assert drawn[190:200, 282:330].any()   # first label above the first box
     assert drawn[242:256, 342:390].any()   # second label below the second box
+
+
+def test_eye_closed_threshold_defaults_to_0_70(tmp_path):
+    from app.config import load_settings
+    config = tmp_path / "config.yaml"
+    config.write_text("ai: {}\n", encoding="utf-8")
+    assert load_settings(config).eye_closed_threshold == pytest.approx(0.70)
+    engine, _ = _eye_engine(tmp_path, FakeEyeSession(closed=(0.8, 0.62)))  # mean 0.71
+    del engine.settings.eye_closed_threshold  # engine falls back to the module default
+    result = engine.process(Frame(10, datetime.now(timezone.utc), 1.0, np.zeros((480, 640, 3), dtype=np.uint8)))
+    assert result is not None and result.drowsiness_state == "eyes_closed"

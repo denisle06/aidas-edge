@@ -43,7 +43,7 @@ class Settings:
     behavior_confidence_threshold: float = 0.25
     behavior_nms_iou_threshold: float = 0.7
     yunet_score_threshold: float = 0.6
-    eye_closed_threshold: float = 0.87
+    eye_closed_threshold: float = 0.70
     camera_reconnect_seconds: float = 1.0
     camera_loop_file: bool = False
     camera_preview_fps: float = 10.0
@@ -118,7 +118,7 @@ def load_settings(config_path: str | Path | None = None) -> Settings:
     behavior_confidence = float(os.getenv("AIDAS_BEHAVIOR_CONFIDENCE_THRESHOLD", ai.get("behavior_confidence_threshold", 0.25)))
     behavior_iou = float(os.getenv("AIDAS_BEHAVIOR_NMS_IOU_THRESHOLD", ai.get("behavior_nms_iou_threshold", 0.7)))
     yunet_threshold = float(os.getenv("AIDAS_YUNET_SCORE_THRESHOLD", ai.get("yunet_score_threshold", 0.6)))
-    eye_closed_threshold = float(os.getenv("AIDAS_EYE_CLOSED_THRESHOLD", ai.get("eye_closed_threshold", 0.87)))
+    eye_closed_threshold = float(os.getenv("AIDAS_EYE_CLOSED_THRESHOLD", ai.get("eye_closed_threshold", 0.70)))
     preview_fps = float(os.getenv("AIDAS_CAMERA_PREVIEW_FPS", camera.get("preview_fps", 10)))
     camera_reconnect = float(os.getenv("AIDAS_CAMERA_RECONNECT_SECONDS", camera.get("reconnect_seconds", 1)))
     recording_segment = int(os.getenv("AIDAS_RECORDING_SEGMENT_SECONDS", recording.get("segment_seconds", 60)))

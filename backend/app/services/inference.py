@@ -23,7 +23,7 @@ IMAGE_MEAN = (0.485, 0.456, 0.406)
 IMAGE_STD = (0.229, 0.224, 0.225)
 EYE_CROP_SIZE = 64
 EYE_CROP_SIDE_FRACTION = 0.6  # square side as a fraction of the inter-eye distance
-EYE_CLOSED_THRESHOLD = 0.87  # chosen on validation: lowest with every dataset's false-closed <= 5%
+EYE_CLOSED_THRESHOLD = 0.70  # chosen on validation (RT-BENE ~85% closed recall, ~7% false-closed)
 EYE_STATE_MODEL_NAME = "MobileNetV3-S eye"
 
 

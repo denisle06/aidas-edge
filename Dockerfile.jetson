@@ -7,7 +7,7 @@ RUN npm run build
 
 FROM nvcr.io/nvidia/pytorch:25.06-py3-igpu AS runtime
 # This is a container-internal bind; scripts/start.sh publishes the host port on 127.0.0.1.
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIDAS_CONTAINER=1 AIDAS_HOST=0.0.0.0 AIDAS_DATA_DIR=/data AIDAS_BEHAVIOR_MODEL_PATH=/models/B_best.onnx AIDAS_DROWSINESS_MODEL_PATH=/models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx AIDAS_FACE_DETECTOR_MODEL_PATH=/models/face_detector/face_detection_yunet_2023mar.onnx
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIDAS_CONTAINER=1 AIDAS_HOST=0.0.0.0 AIDAS_DATA_DIR=/data AIDAS_BEHAVIOR_MODEL_PATH=/models/B_best.onnx AIDAS_DROWSINESS_MODEL_PATH=/models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx AIDAS_FACE_DETECTOR_MODEL_PATH=/models/face_detector/face_detection_yunet_2023mar.onnx AIDAS_EYE_STATE_MODEL_PATH=/models/eye_state/eye_state_mobilenetv3s.onnx
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/backend

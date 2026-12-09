@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Alert, Autocomplete, Button, Chip, TextField } from '@mui/material';
 import type { Detection } from '../../api/contracts';
 
-// Eye-state detections are one small box per eye (pipeline "drowsiness", class eyes_open/eyes_closed).
-const isEyeBox = (d: Detection) => d.pipeline === 'drowsiness' && (d.class_name === 'eyes_open' || d.class_name === 'eyes_closed');
+// Eye-state detections are one small box per eye, from the eye-crop model (the face-classifier fallback keeps the face box and full label).
+const isEyeBox = (d: Detection) => d.pipeline === 'drowsiness' && d.model_name === 'MobileNetV3-S eye';
 
 // Short labels for the small eye boxes ("closed 92%"); the second eye's label goes below its box so the
 // two labels never overlap. Face/behavior boxes keep the full label above the box.

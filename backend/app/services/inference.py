@@ -561,6 +561,8 @@ class InferenceEngine:
         return cv2.FaceDetectorYN.create(str(path), "", size, threshold)
 
     def _configure_drowsiness(self) -> None:
+        # The eye model needs YuNet's eye landmarks, so it is only configured once this pipeline is up.
+        self._eye_state = _PipelineState(reason="needs_drowsiness_pipeline")
         classifier_path = getattr(self.settings, "drowsiness_model_path", None)
         face_path = getattr(self.settings, "face_detector_model_path", None)
         if classifier_path is None or face_path is None:

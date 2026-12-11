@@ -23,9 +23,21 @@ aidas_select_target() {
           AIDAS_DOCKERFILE="Dockerfile.jetson"
           AIDAS_DOCKER_RUNTIME="nvidia"
           ;;
+        36.4.*)
+          # Other L4T 36.4.x releases (JetPack 6.1-6.2.x): same driver branch, untested with the 25.06 iGPU image.
+          echo "Warning: L4T ${l4t_release} is untested (image targets 36.4.3/36.4.4, JetPack 6.2.x); continuing." >&2
+          AIDAS_DOCKERFILE="Dockerfile.jetson"
+          AIDAS_DOCKER_RUNTIME="nvidia"
+          ;;
         *)
-          echo "Unsupported Jetson L4T release '${l4t_release:-unknown}'. This image targets L4T 36.4.3/36.4.4 (JetPack 6.2.x)." >&2
-          return 1
+          if [[ "${AIDAS_SKIP_L4T_CHECK:-}" == "1" ]]; then
+            echo "Warning: L4T '${l4t_release:-unknown}' is unsupported; AIDAS_SKIP_L4T_CHECK=1 so continuing anyway." >&2
+            AIDAS_DOCKERFILE="Dockerfile.jetson"
+            AIDAS_DOCKER_RUNTIME="nvidia"
+          else
+            echo "Unsupported Jetson L4T release '${l4t_release:-unknown}'. This image targets L4T 36.4.x (JetPack 6.1+). Set AIDAS_SKIP_L4T_CHECK=1 to try anyway." >&2
+            return 1
+          fi
           ;;
       esac
       ;;

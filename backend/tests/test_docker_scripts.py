@@ -30,3 +30,14 @@ def test_docker_architecture_and_jetson_l4t_selection(tmp_path):
     unsupported = detect_target(tmp_path / "old", "aarch64", "# R36 (release), REVISION: 3.0\n")
     assert unsupported.returncode != 0
     assert "Unsupported Jetson L4T release '36.3.0'" in unsupported.stderr
+
+
+def test_jetpack5_uses_arm64_cpu_image_and_jetpack61_warns(tmp_path):
+    jp5 = detect_target(tmp_path / "jp5", "aarch64", "# R35 (release), REVISION: 2.1, GCID: 32413640, BOARD: t186ref\n")
+    assert jp5.returncode == 0
+    assert jp5.stdout == "Dockerfile.arm64-cpu "
+
+    jp61 = detect_target(tmp_path / "jp61", "aarch64", "# R36 (release), REVISION: 4.0, GCID: 1\n")
+    assert jp61.returncode == 0
+    assert jp61.stdout == "Dockerfile.jetson nvidia"
+    assert "untested" in jp61.stderr

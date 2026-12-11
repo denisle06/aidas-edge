@@ -1,0 +1,2 @@
+# The app imports only cv2, numpy and onnxruntime for inference (no torch/ultralytics at runtime).
+opencv-python-headless==4.12.0.88

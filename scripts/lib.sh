@@ -29,6 +29,12 @@ aidas_select_target() {
           AIDAS_DOCKERFILE="Dockerfile.jetson"
           AIDAS_DOCKER_RUNTIME="nvidia"
           ;;
+        35.*)
+          # JetPack 5: the NVIDIA 25.06 iGPU image needs r36, so use the generic ARM64 CPU image.
+          echo "L4T ${l4t_release} (JetPack 5) detected: building the ARM64 CPU image (Dockerfile.arm64-cpu)." >&2
+          AIDAS_DOCKERFILE="Dockerfile.arm64-cpu"
+          AIDAS_DOCKER_RUNTIME=""
+          ;;
         *)
           if [[ "${AIDAS_SKIP_L4T_CHECK:-}" == "1" ]]; then
             echo "Warning: L4T '${l4t_release:-unknown}' is unsupported; AIDAS_SKIP_L4T_CHECK=1 so continuing anyway." >&2

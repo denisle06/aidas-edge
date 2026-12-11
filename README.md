@@ -503,6 +503,8 @@ startup succeeds without camera hardware or model weights. To replay a video,
 set `AIDAS_CAMERA_SOURCE` to its in-container path and
 `AIDAS_CAMERA_LOOP_FILE=true`.
 
+On JetPack 5 (L4T r35), `setup.sh` builds `Dockerfile.arm64-cpu` instead: a plain ARM64 image with CPU ONNX Runtime, no NVIDIA runtime needed.
+
 The Jetson Dockerfile targets Orin on L4T 36.4.3/36.4.4 (JetPack 6.2.x) using
 NVIDIA's 25.06 iGPU PyTorch image. `setup.sh` checks architecture and L4T
 compatibility before building. Jetson compatibility is **unverified on hardware**.

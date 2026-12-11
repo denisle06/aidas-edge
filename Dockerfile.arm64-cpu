@@ -1,0 +1,26 @@
+FROM node:22-bookworm-slim AS frontend-build
+WORKDIR /frontend
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci
+COPY frontend/ ./
+RUN npm run build
+
+# Generic ARM64 CPU image for Jetsons on JetPack 5 (L4T r35) or any aarch64 Docker host.
+# Inference is ONNX Runtime on the CPU; no NVIDIA runtime or base image is needed.
+FROM python:3.11-slim-bookworm AS runtime
+# This is a container-internal bind; scripts/start.sh publishes the host port on 127.0.0.1.
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 AIDAS_CONTAINER=1 AIDAS_HOST=0.0.0.0 AIDAS_DATA_DIR=/data AIDAS_BEHAVIOR_MODEL_PATH=/models/B_best.onnx AIDAS_DROWSINESS_MODEL_PATH=/models/drowsiness_2stage/drowsiness_efficientnet_b0.onnx AIDAS_FACE_DETECTOR_MODEL_PATH=/models/face_detector/face_detection_yunet_2023mar.onnx AIDAS_EYE_STATE_MODEL_PATH=/models/eye_state/eye_state_mobilenetv3s.onnx
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgl1 libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app/backend
+COPY backend/requirements.txt /tmp/requirements-base.txt
+COPY docker/requirements-arm64-cpu.txt /tmp/requirements-platform.txt
+RUN python -m pip install --no-cache-dir -r /tmp/requirements-base.txt -r /tmp/requirements-platform.txt
+COPY backend/app ./app
+COPY config.yaml /app/config.yaml
+COPY --from=frontend-build /frontend/dist /app/frontend/dist
+# Model weights intentionally stay out of the image; the launcher mounts /models read-only.
+RUN mkdir -p /data/videos /models
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/system/health', timeout=3)"]
+CMD ["python", "-m", "app"]

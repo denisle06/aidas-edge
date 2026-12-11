@@ -123,7 +123,7 @@ export function AIPage({ connection }: { connection: ConnectionState }) {
     <div className="ai-layout">
       <div className="ai-camera-column">
         <Panel title="Live camera" eyebrow="LOCAL PREVIEW" trailing={<span className="model-badge">{status?.model_name || 'YOLO26n'}{status?.model_version ? ` · ${status.model_version}` : ''}</span>} className="camera-panel">
-          <BrowserCamera autoStart={Boolean(status && status.camera_source !== 'simulator' && (status.camera_source === 'browser-camera' || status.camera_status !== 'available'))} detections={current ? [...(status?.behavior_detections || []),...(status?.drowsiness_detections || [])] : []} />
+          {(!status || status.camera_source === 'browser-camera' || status.camera_status !== 'available') && <BrowserCamera autoStart={Boolean(status && status.camera_source !== 'simulator')} detections={current ? [...(status?.behavior_detections || []),...(status?.drowsiness_detections || [])] : []} />}
           <div className={`camera-view ${cameraAvailable ? 'has-camera' : ''}`} style={{display:status?.camera_source === 'browser-camera' ? 'none' : undefined}}>
             {cameraAvailable ? <img src="/api/camera/stream" alt="Live camera preview with detections from the matching inference frame" onError={() => setCameraFailed(true)} />
               : <EmptyState title={cameraFailed ? 'Preview unavailable' : !current ? 'Camera status stale' : cleanStatus(status?.camera_status || 'Camera unavailable')} detail={cameraMessage} action={cameraFailed ? <Button variant="outlined" size="small" onClick={() => setCameraFailed(false)}>Retry preview</Button> : undefined} />}

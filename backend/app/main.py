@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import logging
 from mimetypes import guess_type
 from contextlib import asynccontextmanager
@@ -152,15 +153,24 @@ async def get_camera_stream(request: Request):
 
     async def frames():
         sequence = 0
+        result_sequence = 0
+        last_result_at = 0.0
         interval = 1 / runtime.settings.camera_preview_fps
         while runtime.camera.status()["status"] == "available":
-            frame = runtime.camera.latest_frame()
-            if frame and frame.sequence > sequence:
-                result = runtime.inference.latest_result()
-                jpeg = result.preview_jpeg if result and result.frame_sequence == frame.sequence else frame.jpeg
-                if jpeg:
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n"
-                sequence = frame.sequence
+            jpeg = None
+            now = time.monotonic()
+            result = runtime.inference.latest_result()
+            # Prefer the newest annotated inference frame. On slow (CPU) devices inference lags the camera,
+            # so the result rarely matches the very latest frame; showing it anyway keeps the boxes visible.
+            if result and result.preview_jpeg and result.frame_sequence > result_sequence:
+                jpeg, result_sequence, last_result_at = result.preview_jpeg, result.frame_sequence, now
+                sequence = max(sequence, result.frame_sequence)
+            elif now - last_result_at > 1.0:
+                frame = runtime.camera.latest_frame()  # no recent inference: plain camera preview
+                if frame and frame.sequence > sequence:
+                    jpeg, sequence = frame.jpeg, frame.sequence
+            if jpeg:
+                yield b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(jpeg)).encode() + b"\r\n\r\n" + jpeg + b"\r\n"
             await asyncio.sleep(interval)
 
     return StreamingResponse(
